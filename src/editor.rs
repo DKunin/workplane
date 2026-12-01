@@ -99,6 +99,17 @@ struct Drag {
     gesture: Gesture,
 }
 
+const DIMENSION_NAMES: [&str; 3] = ["Width", "Depth", "Height"];
+
+struct DimensionEdit {
+    index: usize,
+    axis: usize,
+    anchor: egui::Pos2,
+    value: String,
+    focus: bool,
+    error: Option<String>,
+}
+
 pub struct Editor {
     scene: Scene,
     saved: Scene,
@@ -121,6 +132,7 @@ pub struct Editor {
     error: bool,
     drag: Option<Drag>,
     field_edit: Option<Scene>,
+    dimension_edit: Option<DimensionEdit>,
     allow_close: bool,
     fit: bool,
 }
@@ -157,6 +169,7 @@ impl Editor {
             error: false,
             drag: None,
             field_edit: None,
+            dimension_edit: None,
             allow_close: false,
             fit: false,
         };
@@ -270,6 +283,7 @@ impl Editor {
     }
 
     fn set_workplane(&mut self, plane: Option<Workplane>) {
+        self.dimension_edit = None;
         if self.workplane != plane {
             self.ruler = None;
         }
@@ -410,6 +424,7 @@ impl Editor {
     }
 
     fn select(&mut self, index: Option<usize>, extend: bool) {
+        self.dimension_edit = None;
         self.align_reference = None;
         if !extend {
             self.selection.clear();
@@ -496,6 +511,7 @@ impl Editor {
     }
 
     fn reset(&mut self, scene: Scene, path: Option<PathBuf>) {
+        self.dimension_edit = None;
         self.scene = scene;
         self.saved = self.scene.clone();
         self.path = path;
@@ -602,7 +618,7 @@ impl Editor {
     }
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
-        if editing_text(ctx) {
+        if self.dimension_edit.is_some() || editing_text(ctx) {
             return;
         }
         let menu = |key, shift| {
@@ -777,6 +793,154 @@ impl Editor {
                 }
             });
         });
+    }
+
+    fn set_canvas_dimension(
+        &mut self,
+        index: usize,
+        axis: usize,
+        target: f64,
+    ) -> anyhow::Result<()> {
+        let mesh = self
+            .meshes
+            .iter()
+            .find(|mesh| mesh.index == index)
+            .ok_or_else(|| anyhow::anyhow!("Selected object is unavailable"))?;
+        let bounds = mesh.footprint(self.active_workplane());
+        let mut object = self.scene.objects[index].clone();
+        object.resize_exact(bounds, axis, target)?;
+        self.change(|app| {
+            app.scene.objects[index] = object;
+            app.set_status(format!("{} set to {target} mm", DIMENSION_NAMES[axis]));
+        });
+        Ok(())
+    }
+
+    fn canvas_dimensions(&mut self, ui: &mut egui::Ui, matrix: glam::Mat4, rect: egui::Rect) {
+        let Some(index) = self.single() else {
+            return;
+        };
+        let Some(mesh) = self.meshes.iter().find(|mesh| mesh.index == index) else {
+            return;
+        };
+        let bounds = mesh.footprint(self.active_workplane());
+        let dimensions = bounds.dimensions();
+        let points = [
+            [0., 0., 0.],
+            [1., 0., 0.],
+            [1., 1., 0.],
+            [0., 1., 0.],
+            [0., 0., 1.],
+            [1., 0., 1.],
+            [1., 1., 1.],
+            [0., 1., 1.],
+        ]
+        .map(|corner| {
+            let world = bounds.min + bounds.basis * (dimensions * DVec3::from_array(corner));
+            viewport::project(matrix, rect, world.as_vec3())
+        });
+        let painter = ui.painter().with_clip_rect(rect);
+        for (axis, position) in dimension_label_positions(&painter, rect, points)
+            .into_iter()
+            .enumerate()
+        {
+            let dimension = dimensions[axis];
+            let rounded = (dimension * 1000.).round() / 1000.;
+            if ui
+                .put(
+                    egui::Rect::from_center_size(position, egui::vec2(98., 22.)),
+                    egui::Button::new(format!("{} {dimension:.3} mm", ["W", "D", "H"][axis])),
+                )
+                .on_hover_text(format!(
+                    "Set exact {} on the active workplane",
+                    DIMENSION_NAMES[axis].to_lowercase()
+                ))
+                .clicked()
+            {
+                self.dimension_edit = Some(DimensionEdit {
+                    index,
+                    axis,
+                    anchor: position,
+                    value: if (rounded - dimension).abs() <= 1e-10 {
+                        rounded
+                    } else {
+                        dimension
+                    }
+                    .to_string(),
+                    focus: true,
+                    error: None,
+                });
+            }
+        }
+    }
+
+    fn show_dimension_edit(&mut self, ctx: &egui::Context) {
+        let Some(mut edit) = self.dimension_edit.take() else {
+            return;
+        };
+        if self.single() != Some(edit.index) {
+            return;
+        }
+        let cancel_key =
+            ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::Escape));
+        if cancel_key {
+            return;
+        }
+
+        let mut apply = false;
+        let mut cancel = false;
+        egui::Window::new(format!("Set {}", DIMENSION_NAMES[edit.axis].to_lowercase()))
+            .id(egui::Id::new("exact_canvas_dimension"))
+            .fixed_pos(edit.anchor + egui::vec2(12., -77.))
+            .resizable(false)
+            .collapsible(false)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    let field =
+                        ui.add(egui::TextEdit::singleline(&mut edit.value).desired_width(95.));
+                    if edit.focus {
+                        field.request_focus();
+                        if let Some(mut state) = egui::TextEdit::load_state(ctx, field.id) {
+                            use egui::text::{CCursor, CCursorRange};
+                            state.cursor.set_char_range(Some(CCursorRange::two(
+                                CCursor::new(0),
+                                CCursor::new(edit.value.chars().count()),
+                            )));
+                            state.store(ctx, field.id);
+                        }
+                        edit.focus = false;
+                    }
+                    if field.changed() {
+                        edit.error = None;
+                    }
+                    apply |= (field.has_focus() || field.lost_focus())
+                        && ui.input(|input| input.key_pressed(Key::Enter));
+                    ui.label("mm");
+                });
+                if let Some(error) = &edit.error {
+                    ui.colored_label(Color32::LIGHT_RED, error);
+                }
+                ui.horizontal(|ui| {
+                    apply |= ui.button("Apply").clicked();
+                    cancel = ui.button("Cancel").clicked();
+                });
+            });
+        if apply {
+            let result = edit
+                .value
+                .trim()
+                .replace(',', ".")
+                .parse::<f64>()
+                .map_err(|_| anyhow::anyhow!("Enter a size from 0.1 to 10,000 mm"))
+                .and_then(|target| self.set_canvas_dimension(edit.index, edit.axis, target));
+            match result {
+                Ok(()) => return,
+                Err(error) => edit.error = Some(error.to_string()),
+            }
+        }
+        if !cancel {
+            self.dimension_edit = Some(edit);
+        }
     }
 
     fn toolbar(&mut self, ctx: &egui::Context) {
@@ -1234,6 +1398,7 @@ impl Editor {
             },
         ));
         self.selection_guides(ui, matrix, rect);
+        self.canvas_dimensions(ui, matrix, rect);
         if let Some(datum) = self.ruler
             && let Some(point) = viewport::project(matrix, rect, plane.point(datum).as_vec3())
         {
@@ -1511,9 +1676,6 @@ impl Editor {
                     );
                 }
             }
-            if self.single() == Some(mesh.index) {
-                draw_dimensions(&painter, rect, points, mesh.dimensions);
-            }
         }
         if let Some((index, handles)) = self.handles(matrix, rect) {
             let Some(mesh) = self.meshes.iter().find(|mesh| mesh.index == index) else {
@@ -1650,12 +1812,11 @@ fn measurement_label(painter: &egui::Painter, position: egui::Pos2, label: &str)
     painter.galley(bounds.min, galley, Color32::WHITE);
 }
 
-fn draw_dimensions(
+fn dimension_label_positions(
     painter: &egui::Painter,
     rect: egui::Rect,
     points: [Option<egui::Pos2>; 8],
-    dimensions: DVec3,
-) {
+) -> [egui::Pos2; 3] {
     let stroke = egui::Stroke::new(1_f32, RULER);
     let axes: [&[(usize, usize)]; 3] = [
         &[(0, 1), (3, 2)],
@@ -1663,10 +1824,8 @@ fn draw_dimensions(
         &[(0, 4), (1, 5), (2, 6), (3, 7)],
     ];
     let center = points[0].zip(points[6]).map(|(a, b)| a.lerp(b, 0.5));
-    let mut placed = Vec::<egui::Pos2>::new();
-    let mut fallback = Vec::new();
+    let mut placed: [Option<egui::Pos2>; 3] = [None; 3];
     for (axis, edges) in axes.into_iter().enumerate() {
-        let label = format!("{} {:.2} mm", ["W", "D", "H"][axis], dimensions[axis]);
         let Some((center, (start, end))) = center.zip(
             edges
                 .iter()
@@ -1679,12 +1838,10 @@ fn draw_dimensions(
                     score(*a, *b).total_cmp(&score(*c, *d))
                 }),
         ) else {
-            fallback.push(label);
             continue;
         };
         let direction = end - start;
         if direction.length_sq() < 18_f32.powi(2) {
-            fallback.push(label);
             continue;
         }
         let mut normal = direction.normalized().rot90();
@@ -1694,27 +1851,27 @@ fn draw_dimensions(
         let a = start + normal * 19.;
         let b = end + normal * 19.;
         let position = a.lerp(b, 0.5);
-        if !rect.shrink2(egui::vec2(44., 12.)).contains(position)
+        if !rect.shrink2(egui::vec2(51., 13.)).contains(position)
             || placed
                 .iter()
-                .any(|p| (p.x - position.x).abs() < 84. && (p.y - position.y).abs() < 22.)
+                .flatten()
+                .any(|p| (p.x - position.x).abs() < 100. && (p.y - position.y).abs() < 24.)
         {
-            fallback.push(label);
             continue;
         }
         painter.line_segment([start, a + normal * 4.], stroke);
         painter.line_segment([end, b + normal * 4.], stroke);
         painter.line_segment([a, b], stroke);
-        measurement_label(painter, position, &label);
-        placed.push(position);
+        placed[axis] = Some(position);
     }
-    for (row, label) in fallback.into_iter().enumerate() {
-        measurement_label(
-            painter,
-            rect.left_bottom() + egui::vec2(59., -17. - row as f32 * 23.),
-            &label,
-        );
-    }
+    let mut row = 0.;
+    placed.map(|position| {
+        position.unwrap_or_else(|| {
+            let position = rect.left_bottom() + egui::vec2(59., -17. - row * 26.);
+            row += 1.;
+            position
+        })
+    })
 }
 
 impl eframe::App for Editor {
@@ -1754,6 +1911,7 @@ impl eframe::App for Editor {
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ctx, |ui| self.viewport(ui));
+        self.show_dimension_edit(ctx);
         if let Some(before) = &self.field_edit
             && !ctx.wants_keyboard_input()
             && !ctx.input(|i| i.pointer.primary_down())
@@ -1767,6 +1925,47 @@ impl eframe::App for Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exact_canvas_dimensions_ignore_snap_and_hold_the_angled_base() {
+        let ctx = egui::Context::default();
+        let mut editor = Editor::new(&ctx, None);
+        let mut support = Object::new(
+            Shape::Box {
+                size: [80., 80., 10.],
+            },
+            [0.; 3],
+        );
+        support.rotation[1] = 30.;
+        let normal = DQuat::from_rotation_y(30_f64.to_radians()) * DVec3::Z;
+        editor.add(support);
+        editor.pick_workplane(((normal * 50.).as_vec3(), -normal.as_vec3()));
+        editor.add_primitive(Primitive::Box);
+        let initial = editor.scene.clone();
+        let plane = editor.active_workplane();
+        let anchor = editor.meshes[1].footprint(plane).min;
+        editor.snap = 5.;
+        assert!(editor.set_canvas_dimension(1, 0, f64::NAN).is_err());
+        assert_eq!(editor.scene, initial);
+
+        editor.set_canvas_dimension(1, 0, 25.375).unwrap();
+        let resized = editor.meshes[1].footprint(plane);
+        assert!(resized.dimensions().distance(DVec3::new(25.375, 20., 20.)) < 1e-8);
+        assert!(resized.min.distance(anchor) < 1e-8);
+        editor.set_canvas_dimension(1, 2, 12.625).unwrap();
+        let resized = editor.meshes[1].footprint(plane);
+        assert!(
+            resized
+                .dimensions()
+                .distance(DVec3::new(25.375, 20., 12.625))
+                < 1e-8
+        );
+        assert!(resized.min.distance(anchor) < 1e-8);
+        assert!(editor.meshes[1].clearance(plane).abs() < 1e-8);
+        editor.undo(false);
+        editor.undo(false);
+        assert_eq!(editor.scene, initial);
+    }
 
     #[test]
     fn edge_handles_resize_one_axis_on_a_thirty_degree_face() {

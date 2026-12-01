@@ -41,6 +41,7 @@ impl DisplayMesh {
             return Footprint {
                 min: self.bounds_min,
                 span: self.dimensions.truncate(),
+                height: self.dimensions.z,
                 basis: plane.basis,
             };
         }
@@ -55,6 +56,7 @@ impl DisplayMesh {
         Footprint {
             min: plane.origin + plane.basis * min,
             span: (max - min).truncate(),
+            height: max.z - min.z,
             basis: plane.basis,
         }
     }

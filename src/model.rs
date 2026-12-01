@@ -54,10 +54,15 @@ pub enum Shape {
 pub struct Footprint {
     pub min: DVec3,
     pub span: DVec2,
+    pub height: f64,
     pub basis: DMat3,
 }
 
 impl Footprint {
+    pub fn dimensions(self) -> DVec3 {
+        self.span.extend(self.height)
+    }
+
     pub fn point(self, fraction: DVec2) -> DVec3 {
         self.min + self.basis * (self.span * fraction).extend(0.)
     }
@@ -134,6 +139,41 @@ impl Object {
         )
     }
 
+    pub fn resize_exact(&mut self, bounds: Footprint, axis: usize, target: f64) -> Result<()> {
+        ensure!(
+            (0.1..=10_000.).contains(&target),
+            "Enter a size from 0.1 to 10,000 mm"
+        );
+        let original = bounds.dimensions()[axis];
+        ensure!(
+            original.is_finite() && original > 0.,
+            "Invalid object dimension"
+        );
+        if (target - original).abs() <= 1e-10 {
+            return Ok(());
+        }
+        let mut scales = DVec3::ONE;
+        scales[axis] = target / original;
+        let stretch = bounds.basis * DMat3::from_diagonal(scales) * bounds.basis.transpose();
+        if self.has_aligned_dimensions(bounds.basis) {
+            let position = Self::scaled_position(self.position, bounds.min, stretch)?;
+            let dimensions = self.dimensions_mut().expect("primitive dimensions");
+            let authored = target * (dimensions[axis] / original);
+            if (0.1..=10_000.).contains(&authored) {
+                dimensions[axis] = authored;
+                self.position = position;
+                return Ok(());
+            }
+        }
+        self.stretch_world(bounds.min, stretch)
+    }
+
+    fn has_aligned_dimensions(&self, basis: DMat3) -> bool {
+        self.stretch.is_none()
+            && matches!(self.shape, Shape::Box { .. } | Shape::Cylinder { .. })
+            && DMat3::from_quat(self.orientation()).abs_diff_eq(basis, 1e-10)
+    }
+
     pub fn resize_footprint(
         &mut self,
         footprint: Footprint,
@@ -147,10 +187,7 @@ impl Object {
             span.is_finite() && span.min_element() > 0.,
             "Invalid footprint"
         );
-        let orientation = DMat3::from_quat(self.orientation());
-        let local = self.stretch.is_none()
-            && matches!(self.shape, Shape::Box { .. } | Shape::Cylinder { .. })
-            && orientation.abs_diff_eq(footprint.basis, 1e-10);
+        let local = self.has_aligned_dimensions(footprint.basis);
         let original = if local {
             DVec3::from_array(*self.dimensions_mut().expect("primitive dimensions")).truncate()
         } else {
@@ -563,6 +600,7 @@ mod tests {
                 Footprint {
                     min,
                     span: (max - min).truncate(),
+                    height: max.z - min.z,
                     basis: DMat3::IDENTITY,
                 },
                 DVec2::new(-1., 1.),
