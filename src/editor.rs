@@ -27,9 +27,50 @@ fn editing_text(ctx: &egui::Context) -> bool {
 enum Primitive {
     Box,
     Cylinder,
+    Dice(&'static str, &'static [u8]),
 }
 
+const PALETTE: [(Primitive, &[u8]); 8] = [
+    (Primitive::Box, include_bytes!("../assets/shapes/box.png")),
+    (
+        Primitive::Cylinder,
+        include_bytes!("../assets/shapes/cylinder.png"),
+    ),
+    (
+        Primitive::Dice("D4", include_bytes!("../assets/shapes/d4.stl")),
+        include_bytes!("../assets/shapes/d4.png"),
+    ),
+    (
+        Primitive::Dice("D6", include_bytes!("../assets/shapes/d6.stl")),
+        include_bytes!("../assets/shapes/d6.png"),
+    ),
+    (
+        Primitive::Dice("D8", include_bytes!("../assets/shapes/d8.stl")),
+        include_bytes!("../assets/shapes/d8.png"),
+    ),
+    (
+        Primitive::Dice("D10", include_bytes!("../assets/shapes/d10.stl")),
+        include_bytes!("../assets/shapes/d10.png"),
+    ),
+    (
+        Primitive::Dice("D12", include_bytes!("../assets/shapes/d12.stl")),
+        include_bytes!("../assets/shapes/d12.png"),
+    ),
+    (
+        Primitive::Dice("D20", include_bytes!("../assets/shapes/d20.stl")),
+        include_bytes!("../assets/shapes/d20.png"),
+    ),
+];
+
 impl Primitive {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Box => "Box",
+            Self::Cylinder => "Cylinder",
+            Self::Dice(name, _) => name,
+        }
+    }
+
     fn object(self, position: [f64; 3]) -> Object {
         let shape = match self {
             Self::Box => Shape::Box {
@@ -39,6 +80,10 @@ impl Primitive {
                 size: [20., 20., 20.],
                 sides: 48,
             },
+            Self::Dice(name, data) => {
+                return model::palette_mesh(name, data, position)
+                    .expect("bundled shape must be a valid solid");
+            }
         };
         Object::new(shape, position)
     }
@@ -111,6 +156,7 @@ struct DimensionEdit {
 }
 
 pub struct Editor {
+    thumbnails: [egui::TextureHandle; PALETTE.len()],
     scene: Scene,
     saved: Scene,
     path: Option<PathBuf>,
@@ -149,6 +195,18 @@ impl Editor {
             style.spacing.button_padding = egui::vec2(10., 5.);
         });
         let mut app = Self {
+            thumbnails: PALETTE.map(|(primitive, bytes)| {
+                let image =
+                    eframe::icon_data::from_png_bytes(bytes).expect("valid shape thumbnail");
+                ctx.load_texture(
+                    primitive.name(),
+                    egui::ColorImage::from_rgba_unmultiplied(
+                        [image.width as usize, image.height as usize],
+                        &image.rgba,
+                    ),
+                    egui::TextureOptions::LINEAR,
+                )
+            }),
             scene: Scene::default(),
             saved: Scene::default(),
             path: None,
@@ -343,7 +401,7 @@ impl Editor {
             self.pan_mode = false;
             self.align_reference = None;
             self.picking_workplane = false;
-            self.set_status("Click the workplane to place the ruler");
+            self.set_status("Click the workplane to set zero · Select one object to measure it");
         } else {
             self.set_status("Ruler pick cancelled");
         }
@@ -360,10 +418,17 @@ impl Editor {
         if let Some(datum) = datum {
             self.ruler = Some(datum);
             self.picking_ruler = false;
-            self.set_status("Ruler set · Offsets appear in Selection");
+            self.set_status("Ruler set · Select one object to view and edit its offsets");
         } else {
             self.fail(anyhow::anyhow!("Point the camera toward the workplane"));
         }
+    }
+
+    fn ruler_offset(&self, index: usize) -> Option<DVec3> {
+        let plane = self.active_workplane();
+        let origin = plane.point(self.ruler?);
+        let mesh = self.meshes.iter().find(|mesh| mesh.index == index)?;
+        Some(plane.basis.transpose() * (mesh.footprint(plane).min - origin))
     }
 
     fn pick_workplane(&mut self, ray: (Vec3, Vec3)) {
@@ -391,13 +456,22 @@ impl Editor {
             self.place_primitive(primitive, DVec2::ZERO);
             return;
         }
-        let x = self
+        let mut object = primitive.object([0.; 3]);
+        let left_extent = match &object.shape {
+            Shape::Mesh(mesh) => mesh
+                .vertices
+                .iter()
+                .map(|point| -f64::from(point[0]))
+                .fold(0., f64::max),
+            _ => 10.,
+        };
+        object.position[0] = self
             .meshes
             .iter()
-            .map(|mesh| f64::from(mesh.max().x) + 14.)
+            .map(|mesh| f64::from(mesh.max().x) + left_extent + 4.)
             .reduce(f64::max)
             .unwrap_or(0.);
-        self.add(primitive.object([x, 0., 0.]));
+        self.add(object);
         self.fit = true;
     }
 
@@ -1078,21 +1152,34 @@ impl Editor {
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     ui.heading("Shapes");
-                    ui.horizontal(|ui| {
-                        for (label, primitive) in
-                            [("Box", Primitive::Box), ("Cylinder", Primitive::Cylinder)]
-                        {
-                            let response = ui.add_sized(
-                                [100., 40.],
-                                egui::Button::new(label).sense(egui::Sense::click_and_drag()),
-                            );
-                            response.dnd_set_drag_payload(primitive);
-                            if response.clicked() {
-                                self.add_primitive(primitive);
+                    for (row, entries) in PALETTE.chunks(4).enumerate() {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().button_padding = egui::vec2(4., 4.);
+                            for (column, &(primitive, _)) in entries.iter().enumerate() {
+                                let texture = self.thumbnails[row * 4 + column].id();
+                                let image = egui::Image::new((texture, egui::vec2(36., 36.)));
+                                let response = ui.add_sized(
+                                    [47., 46.],
+                                    egui::Button::image(image).sense(egui::Sense::click_and_drag()),
+                                );
+                                response.widget_info(|| {
+                                    egui::WidgetInfo::labeled(
+                                        egui::WidgetType::Button,
+                                        true,
+                                        primitive.name(),
+                                    )
+                                });
+                                response.dnd_set_drag_payload(primitive);
+                                if response.clicked() {
+                                    self.add_primitive(primitive);
+                                }
+                                response.on_hover_text(format!(
+                                    "{} · Click to add or drag to the workplane",
+                                    primitive.name()
+                                ));
                             }
-                            response.on_hover_text("Drag to the workplane or click to add");
-                        }
-                    });
+                        });
+                    }
                     ui.separator();
                     ui.heading("Objects");
                     for i in 0..self.scene.objects.len() {
@@ -1160,21 +1247,20 @@ impl Editor {
     fn properties(&mut self, ui: &mut egui::Ui, i: usize) {
         let before = self.scene.clone();
         let plane = self.active_workplane();
-        let (labels, axes, zeros) = match self.ruler {
-            Some(datum) if plane.normal() == DVec3::Z => {
-                let datum = plane.point(datum);
-                (
-                    ["X offset", "Y offset", "Lift Z"],
-                    DMat3::IDENTITY,
-                    datum.with_z(0.),
-                )
-            }
-            Some(datum) => (
-                ["U offset", "V offset", "Normal offset"],
+        let (labels, axes, zeros) = if let Some(offset) = self.ruler_offset(i) {
+            let labels = if plane.normal() == DVec3::Z {
+                ["X offset", "Y offset", "Z offset"]
+            } else {
+                ["U offset", "V offset", "Normal offset"]
+            };
+            let position = DVec3::from_array(self.scene.objects[i].position);
+            (
+                labels,
                 plane.basis,
-                plane.basis.transpose() * plane.point(datum),
-            ),
-            None => (["X", "Y", "Lift Z"], DMat3::IDENTITY, DVec3::ZERO),
+                plane.basis.transpose() * position - offset,
+            )
+        } else {
+            (["X", "Y", "Lift Z"], DMat3::IDENTITY, DVec3::ZERO)
         };
         let object = &mut self.scene.objects[i];
         let mut changed = false;
@@ -1435,20 +1521,7 @@ impl Editor {
         ));
         self.selection_guides(ui, matrix, rect);
         self.canvas_dimensions(ui, matrix, rect);
-        if let Some(datum) = self.ruler
-            && let Some(point) = viewport::project(matrix, rect, plane.point(datum).as_vec3())
-        {
-            let painter = ui.painter().with_clip_rect(rect);
-            painter.circle_filled(point, 4., RULER);
-            painter.circle_stroke(point, 10., egui::Stroke::new(1.5_f32, RULER));
-            painter.text(
-                point + egui::vec2(12., -8.),
-                egui::Align2::LEFT_BOTTOM,
-                "0, 0",
-                egui::FontId::proportional(13.),
-                RULER,
-            );
-        }
+        self.draw_ruler(ui, matrix, rect);
         ui.scope_builder(
             egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(
                 rect.min + egui::vec2(14., 14.),
@@ -1483,7 +1556,7 @@ impl Editor {
                         self.set_workplane(None);
                     }
                     if ui.selectable_label(self.picking_ruler, "Ruler")
-                        .on_hover_text("Place a ruler datum · R")
+                        .on_hover_text("Set zero and measure offsets to the selected object's bounds · R")
                         .clicked()
                     {
                         self.toggle_ruler_picker();
@@ -1514,6 +1587,53 @@ impl Editor {
         );
         if let Some(reference) = self.align_reference {
             self.align_controls(ui, rect, reference);
+        }
+    }
+
+    fn draw_ruler(&self, ui: &egui::Ui, matrix: glam::Mat4, rect: egui::Rect) {
+        let Some(datum) = self.ruler else { return };
+        let plane = self.active_workplane();
+        let origin = plane.point(datum);
+        let project = |point: DVec3| viewport::project(matrix, rect, point.as_vec3());
+        let painter = ui.painter().with_clip_rect(rect);
+        if let Some(offset) = self.single().and_then(|index| self.ruler_offset(index)) {
+            let points = [
+                DVec3::ZERO,
+                DVec3::new(offset.x, 0., 0.),
+                offset.with_z(0.),
+                offset,
+            ]
+            .map(|point| project(origin + plane.basis * point));
+            let labels = if plane.normal() == DVec3::Z {
+                ["X", "Y", "Z"]
+            } else {
+                ["U", "V", "N"]
+            };
+            for (axis, label) in labels.into_iter().enumerate() {
+                if offset[axis].abs() < 0.0005 {
+                    continue;
+                }
+                if let Some((a, b)) = points[axis].zip(points[axis + 1]) {
+                    let stroke = egui::Stroke::new(1.5_f32, REFERENCE);
+                    painter.line_segment([a, b], stroke);
+                    painter.circle_filled(b, 2.5, REFERENCE);
+                    if a.distance(b) >= 24. {
+                        let label = format!("{label} {:+.2} mm", offset[axis]);
+                        measurement_label(&painter, a.lerp(b, 0.5) - egui::vec2(0., 12.), &label);
+                    }
+                }
+            }
+        }
+        if let Some(point) = project(origin) {
+            painter.circle_filled(point, 4., REFERENCE);
+            painter.circle_stroke(point, 10., egui::Stroke::new(1.5_f32, REFERENCE));
+            painter.text(
+                point + egui::vec2(12., -8.),
+                egui::Align2::LEFT_BOTTOM,
+                "0, 0",
+                egui::FontId::proportional(13.),
+                REFERENCE,
+            );
         }
     }
 
@@ -2321,6 +2441,68 @@ mod tests {
                 assert_eq!(editor.scene, original);
             }
         }
+    }
+
+    #[test]
+    fn bundled_dice_place_on_the_workplane_and_survive_save_and_export() {
+        let ctx = egui::Context::default();
+        let mut editor = Editor::new(&ctx, None);
+        let directory = tempfile::tempdir().unwrap();
+        let project = directory.path().join("dice.workplane");
+        let stl = directory.path().join("dice.stl");
+        let plane =
+            Workplane::from_face(DVec3::new(0., 0., 7.), DVec3::new(0., 1., 1.).normalize());
+        editor.set_workplane(Some(plane));
+        for (index, ((primitive, _), name)) in PALETTE
+            .iter()
+            .skip(2)
+            .zip(["D4", "D6", "D8", "D10", "D12", "D20"])
+            .enumerate()
+        {
+            let center = DVec2::new(50. * index as f64, 8.);
+            editor.place_primitive(*primitive, center);
+            assert_eq!(editor.scene.objects[index].name, name);
+            let mesh = &editor.meshes[index];
+            assert!(mesh.clearance(plane).abs() < 1e-8, "{name}");
+            let bounds = mesh.footprint(plane);
+            assert!(
+                (plane.coordinates(bounds.point(DVec2::splat(0.5))) - center).length() < 1e-5,
+                "{name}"
+            );
+        }
+        model::save(&editor.scene, &project).unwrap();
+        let reopened = model::open(&project).unwrap();
+        assert_eq!(reopened, editor.scene);
+        model::export(&reopened, &stl).unwrap();
+        model::import(&stl).unwrap();
+    }
+
+    #[test]
+    fn ruler_measures_signed_bounds_and_height_relative_to_its_plane() {
+        let ctx = egui::Context::default();
+        let mut editor = Editor::new(&ctx, None);
+        editor.set_workplane(Some(Workplane::from_face(
+            DVec3::new(0., 0., 10.),
+            DVec3::Z,
+        )));
+        editor.add(Primitive::Box.object([20., 25., 10.]));
+        editor.ruler = Some(DVec2::new(15., 10.));
+        assert_eq!(editor.ruler_offset(0), Some(DVec3::new(-5., 5., 0.)));
+        editor.move_objects([(0, [27., 25., 13.])]);
+        assert_eq!(editor.ruler_offset(0), Some(DVec3::new(2., 5., 3.)));
+        editor.set_workplane(Some(Workplane::from_face(
+            DVec3::new(0., 0., 10.),
+            DVec3::Y,
+        )));
+        editor.place_primitive(Primitive::Box, DVec2::new(20., 25.));
+        editor.ruler = Some(DVec2::new(15., 10.));
+        assert!(
+            editor
+                .ruler_offset(1)
+                .unwrap()
+                .distance(DVec3::new(-5., 5., 0.))
+                < 1e-8
+        );
     }
 
     #[test]

@@ -1,6 +1,6 @@
 use std::{
     fs::File,
-    io::{BufReader, BufWriter, Write},
+    io::{BufReader, BufWriter, Cursor, Read, Seek, Write},
     path::Path,
     sync::Arc,
 };
@@ -468,12 +468,37 @@ pub fn triangles(body: &Manifold) -> impl Iterator<Item = [DVec3; 3]> + '_ {
     })
 }
 
-pub fn import(path: &Path) -> Result<Object> {
-    let mesh = stl_io::read_stl(&mut BufReader::new(File::open(path)?))?;
-    let mesh = Mesh {
+fn read_stl(reader: &mut (impl Read + Seek)) -> Result<Mesh> {
+    let mesh = stl_io::read_stl(reader)?;
+    Ok(Mesh {
         vertices: mesh.vertices.iter().map(|v| [v[0], v[1], v[2]]).collect(),
         faces: mesh.faces.iter().map(|f| f.vertices).collect(),
-    };
+    })
+}
+
+pub fn palette_mesh(name: &str, data: &[u8], position: [f64; 3]) -> Result<Object> {
+    let mut mesh = read_stl(&mut Cursor::new(data))?;
+    let (min, max) = mesh.vertices.iter().fold(
+        (DVec3::splat(f64::INFINITY), DVec3::splat(f64::NEG_INFINITY)),
+        |(min, max), &vertex| {
+            let point = DVec3::from_array(vertex.map(f64::from));
+            (min.min(point), max.max(point))
+        },
+    );
+    let origin = min.midpoint(max).with_z(min.z);
+    for vertex in &mut mesh.vertices {
+        *vertex = (DVec3::from_array(vertex.map(f64::from)) - origin)
+            .as_vec3()
+            .to_array();
+    }
+    mesh.solid()?;
+    let mut object = Object::new(Shape::Mesh(Arc::new(mesh)), position);
+    object.name = name.into();
+    Ok(object)
+}
+
+pub fn import(path: &Path) -> Result<Object> {
+    let mesh = read_stl(&mut BufReader::new(File::open(path)?))?;
     mesh.solid()?;
     let mut object = Object::new(Shape::Mesh(Arc::new(mesh)), [0.; 3]);
     if let Some(name) = path.file_stem() {
