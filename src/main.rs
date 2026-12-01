@@ -30,7 +30,7 @@ fn main() -> eframe::Result {
         },
         Box::new(move |cc| {
             viewport::initialize(cc.wgpu_render_state.as_ref().expect("wgpu renderer"));
-            Ok(Box::new(editor::Editor::new(cc, path)))
+            Ok(Box::new(editor::Editor::new(&cc.egui_ctx, path)))
         }),
     )
 }

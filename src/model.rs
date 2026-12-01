@@ -6,15 +6,15 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use glam::Vec3;
+use glam::{DMat3, DQuat, DVec3};
 use manifold_rust::{
-    linalg::Vec3 as KernelVec,
+    linalg::{Mat3x4, Vec3 as KernelVec},
     manifold::Manifold,
     types::{Error, MeshGL64},
 };
 use serde::{Deserialize, Serialize};
 
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Scene {
@@ -36,6 +36,8 @@ pub struct Object {
     pub name: String,
     pub position: [f64; 3],
     pub rotation: [f64; 3],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stretch: Option<[[f64; 3]; 3]>,
     pub hole: bool,
     pub shape: Shape,
 }
@@ -66,6 +68,7 @@ impl Object {
             name: name.into(),
             position,
             rotation: [0.; 3],
+            stretch: None,
             hole: false,
             shape,
         }
@@ -76,6 +79,51 @@ impl Object {
             Shape::Box { size } | Shape::Cylinder { size, .. } => Some(size),
             _ => None,
         }
+    }
+
+    pub fn can_resize_footprint(&self) -> bool {
+        self.stretch.is_none()
+            && self.rotation == [0.; 3]
+            && matches!(self.shape, Shape::Box { .. } | Shape::Cylinder { .. })
+    }
+
+    fn orientation(&self) -> DQuat {
+        let [x, y, z] = self.rotation.map(f64::to_radians);
+        DQuat::from_euler(glam::EulerRot::ZYX, z, y, x)
+    }
+
+    fn stretch_matrix(&self) -> DMat3 {
+        self.stretch
+            .as_ref()
+            .map(DMat3::from_cols_array_2d)
+            .unwrap_or(DMat3::IDENTITY)
+    }
+
+    fn set_stretch(&mut self, stretch: DMat3) {
+        self.stretch = (stretch != DMat3::IDENTITY).then(|| stretch.to_cols_array_2d());
+    }
+
+    pub fn resize_height(&mut self, bottom: f64, height: f64, target: f64) -> Result<()> {
+        ensure!(
+            height > 0. && target.is_finite() && target > 0.,
+            "Invalid height"
+        );
+        if target == height {
+            return Ok(());
+        }
+        if self.can_resize_footprint() && (0.1..=10000.).contains(&target) {
+            self.dimensions_mut().expect("primitive dimensions")[2] = target;
+            return Ok(());
+        }
+        let factor = target / height;
+        let z = bottom + factor * (self.position[2] - bottom);
+        ensure!(z.abs() <= 1e6, "Resized shape is outside the work area");
+        // Express the world-Z stretch in the object's local coordinate system.
+        let rotation = DMat3::from_quat(self.orientation());
+        let scale = DMat3::from_diagonal(DVec3::new(1., 1., factor));
+        self.set_stretch(rotation.transpose() * scale * rotation * self.stretch_matrix());
+        self.position[2] = z;
+        Ok(())
     }
 
     pub fn solid(&self) -> Result<Manifold> {
@@ -98,6 +146,17 @@ impl Object {
             }
             Shape::Mesh(mesh) => mesh.solid()?,
             Shape::Group(objects) => grouped_solid(objects)?,
+        };
+        let body = if let Some(stretch) = self.stretch {
+            let matrix = DMat3::from_cols_array_2d(&stretch);
+            ensure!(
+                matrix.is_finite() && matrix.determinant().is_finite() && matrix.determinant() > 0.,
+                "Invalid object stretch"
+            );
+            let [a, b, c] = stretch.map(vector);
+            body.transform(&Mat3x4::from_cols(a, b, c, KernelVec::new(0., 0., 0.)))
+        } else {
+            body
         };
         let [x, y, z] = self.rotation;
         valid(body.rotate(x, y, z).translate(vector(self.position)))
@@ -139,6 +198,70 @@ fn grouped_solid(objects: &[Object]) -> Result<Manifold> {
     Ok(body)
 }
 
+#[derive(Clone, Copy)]
+pub enum AlignAxis {
+    X,
+    Y,
+}
+
+#[derive(Clone, Copy)]
+pub enum AlignPoint {
+    Min,
+    Center,
+    Max,
+}
+
+pub fn align(
+    scene: &mut Scene,
+    reference: usize,
+    moving: impl IntoIterator<Item = usize>,
+    axis: AlignAxis,
+    point: AlignPoint,
+) -> Result<()> {
+    let coordinate = match axis {
+        AlignAxis::X => 0,
+        AlignAxis::Y => 1,
+    };
+    let anchor = |object: &Object| {
+        let bounds = object.solid()?.bounding_box();
+        let (min, max) = match axis {
+            AlignAxis::X => (bounds.min.x, bounds.max.x),
+            AlignAxis::Y => (bounds.min.y, bounds.max.y),
+        };
+        Ok::<_, anyhow::Error>(match point {
+            AlignPoint::Min => min,
+            AlignPoint::Center => f64::midpoint(min, max),
+            AlignPoint::Max => max,
+        })
+    };
+    let target = anchor(
+        scene
+            .objects
+            .get(reference)
+            .context("Missing reference object")?,
+    )?;
+    let positions = moving
+        .into_iter()
+        .filter(|&index| index != reference)
+        .map(|index| {
+            let object = scene
+                .objects
+                .get(index)
+                .context("Missing object to align")?;
+            let position = object.position[coordinate] + (target - anchor(object)?);
+            ensure!(
+                position.is_finite() && position.abs() <= 1e6,
+                "Aligned position is outside the work area"
+            );
+            Ok((index, position))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    for (index, position) in positions {
+        scene.objects[index].position[coordinate] = position;
+    }
+    Ok(())
+}
+
 pub fn group(mut objects: Vec<Object>) -> Result<Object> {
     let body = grouped_solid(&objects)?;
     let b = body.bounding_box();
@@ -155,16 +278,23 @@ pub fn ungroup(object: &Object) -> Result<Vec<Object>> {
     let Shape::Group(children) = &object.shape else {
         anyhow::bail!("Select a group to ungroup");
     };
-    let radians = object.rotation.map(f64::to_radians);
-    let rotation = glam::DQuat::from_euler(glam::EulerRot::ZYX, radians[2], radians[1], radians[0]);
-    let offset = glam::DVec3::from_array(object.position);
+    let rotation = object.orientation();
+    let offset = DVec3::from_array(object.position);
+    let parent_linear = DMat3::from_quat(rotation) * object.stretch_matrix();
     let mut children = children.clone();
     for child in &mut children {
-        let [x, y, z] = child.rotation.map(f64::to_radians);
-        let combined = rotation * glam::DQuat::from_euler(glam::EulerRot::ZYX, z, y, x);
+        let orientation = child.orientation();
+        let combined = rotation * orientation;
         let (z, y, x) = combined.to_euler(glam::EulerRot::ZYX);
         child.rotation = [x.to_degrees(), y.to_degrees(), z.to_degrees()];
-        child.position = (rotation * glam::DVec3::from_array(child.position) + offset).to_array();
+        let position = DVec3::from_array(child.position);
+        if object.stretch.is_some() {
+            let linear = parent_linear * DMat3::from_quat(orientation) * child.stretch_matrix();
+            child.set_stretch(DMat3::from_quat(child.orientation()).transpose() * linear);
+            child.position = (parent_linear * position + offset).to_array();
+        } else {
+            child.position = (rotation * position + offset).to_array();
+        }
     }
     Ok(children)
 }
@@ -204,11 +334,11 @@ impl Mesh {
     }
 }
 
-pub fn triangles(body: &Manifold) -> impl Iterator<Item = [Vec3; 3]> + '_ {
+pub fn triangles(body: &Manifold) -> impl Iterator<Item = [DVec3; 3]> + '_ {
     let mesh = body.get_mesh_gl64(-1);
     (0..mesh.num_tri()).map(move |index| {
         mesh.get_tri_verts(index)
-            .map(|i| Vec3::from_array(mesh.get_vert_pos(i as usize).map(|v| v as f32)))
+            .map(|i| DVec3::from_array(mesh.get_vert_pos(i as usize)))
     })
 }
 
@@ -239,6 +369,7 @@ pub fn export(scene: &Scene, path: &Path) -> Result<()> {
     let body = merged.context("There are no solids to export")?;
     let facets: Vec<_> = triangles(&body)
         .map(|vertices| {
+            let vertices = vertices.map(|vertex| vertex.as_vec3());
             let normal = (vertices[1] - vertices[0])
                 .cross(vertices[2] - vertices[0])
                 .normalize_or_zero();
@@ -255,14 +386,15 @@ pub fn export(scene: &Scene, path: &Path) -> Result<()> {
 }
 
 pub fn open(path: &Path) -> Result<Scene> {
-    let scene: Scene = serde_json::from_reader(BufReader::new(File::open(path)?))?;
+    let mut scene: Scene = serde_json::from_reader(BufReader::new(File::open(path)?))?;
     ensure!(
-        scene.version == VERSION,
+        (1..=VERSION).contains(&scene.version),
         "Unsupported Workplane file version"
     );
     for object in &scene.objects {
         object.solid()?;
     }
+    scene.version = VERSION;
     Ok(scene)
 }
 
@@ -319,6 +451,125 @@ mod tests {
             "actual {}, expected {expected}",
             body.volume()
         );
+    }
+
+    #[test]
+    fn height_resize_preserves_rotated_group_footprint_and_editability() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("resized.workplane");
+        let (block, cutter) = through_hole();
+        let mut object = group(vec![block, cutter])?;
+        object.rotation = [20., 15., 30.];
+        object.position = [4., 7., 13.];
+        let before = object.solid()?;
+        let bounds = before.bounding_box();
+        let height = bounds.max.z - bounds.min.z;
+        let target = height * 1.65;
+        object.resize_height(bounds.min.z, height, target)?;
+        let scene = Scene {
+            objects: vec![object],
+            ..Scene::default()
+        };
+        save(&scene, &path)?;
+        let scene = open(&path)?;
+        let object = &scene.objects[0];
+        let resized = object.solid()?;
+        let actual = resized.bounding_box();
+        for (a, b) in [
+            (actual.min.x, bounds.min.x),
+            (actual.max.x, bounds.max.x),
+            (actual.min.y, bounds.min.y),
+            (actual.max.y, bounds.max.y),
+            (actual.min.z, bounds.min.z),
+            (actual.max.z, bounds.min.z + target),
+        ] {
+            assert!((a - b).abs() < 1e-8, "{a} vs {b}");
+        }
+        let children = ungroup(object)?;
+        assert!(children[1].hole);
+        assert!(children[1].stretch.is_some());
+        assert_volume(&resized, before.volume() * 1.65);
+        let reconstructed = grouped_solid(&children)?;
+        assert_volume(&reconstructed, resized.volume());
+        let stl = temp.path().join("resized.stl");
+        export(&scene, &stl)?;
+        stl_io::read_stl(&mut File::open(&stl)?)?.validate()?;
+        let mut imported = import(&stl)?;
+        let imported_bounds = imported.solid()?.bounding_box();
+        imported.resize_height(
+            imported_bounds.min.z,
+            imported_bounds.max.z - imported_bounds.min.z,
+            target * 0.6,
+        )?;
+        let imported_bounds = imported.solid()?.bounding_box();
+        assert!((imported_bounds.max.z - imported_bounds.min.z - target * 0.6).abs() < 1e-8);
+        Ok(())
+    }
+
+    #[test]
+    fn opens_legacy_scene_without_stretch() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("legacy.workplane");
+        std::fs::write(
+            &path,
+            r#"{"version":1,"objects":[{"name":"Box","position":[3,4,5],"rotation":[0,0,0],"hole":false,"shape":{"Box":{"size":[23,24,25]}}}]}"#,
+        )?;
+        let scene = open(&path)?;
+        assert_eq!(scene.version, VERSION);
+        assert_eq!(scene.objects[0].stretch, None);
+        assert_volume(&scene.objects[0].solid()?, 23. * 24. * 25.);
+        Ok(())
+    }
+
+    #[test]
+    fn aligns_off_center_cutter_and_exports_watertight_stl() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("centered-cut.stl");
+        let (mut block, mut cutter) = through_hole();
+        block.position = [3., -4., 0.];
+        cutter.position = [15.25, 8.5, -1.];
+        let mut scene = Scene {
+            objects: vec![cutter.clone(), block.clone()],
+            ..Default::default()
+        };
+
+        align(&mut scene, 1, [0, 1], AlignAxis::X, AlignPoint::Center)?;
+        assert_eq!(scene.objects[0].position, [3., 8.5, -1.]);
+        align(&mut scene, 1, [0, 1], AlignAxis::Y, AlignPoint::Center)?;
+        assert_eq!(scene.objects[1], block);
+        cutter.position = [3., -4., -1.];
+        assert_eq!(scene.objects[0], cutter);
+
+        scene.objects = vec![group(scene.objects)?];
+        export(&scene, &path)?;
+        stl_io::read_stl(&mut File::open(&path)?)?.validate()?;
+        let cut_volume = 10. * 24. * 4_f64.powi(2) * (TAU / 48.).sin();
+        assert_volume(&import(&path)?.solid()?, 12_000. - cut_volume);
+        Ok(())
+    }
+
+    #[test]
+    fn aligns_world_edges_and_leaves_scene_intact_on_error() -> Result<()> {
+        let (block, mut cutter) = through_hole();
+        cutter.shape = Shape::Box {
+            size: [8., 4., 12.],
+        };
+        cutter.rotation[2] = 90.;
+        let mut scene = Scene {
+            objects: vec![block.clone(), cutter],
+            ..Default::default()
+        };
+        let before = scene.clone();
+        assert!(align(&mut scene, 0, [1, 2], AlignAxis::X, AlignPoint::Min).is_err());
+        assert_eq!(scene, before);
+        align(&mut scene, 0, [1], AlignAxis::X, AlignPoint::Min)?;
+        align(&mut scene, 0, [1], AlignAxis::Y, AlignPoint::Max)?;
+        let bounds = scene.objects[1].solid()?.bounding_box();
+        assert!((bounds.min.x + 20.).abs() < 1e-8);
+        assert!((bounds.max.y - 15.).abs() < 1e-8);
+        assert_eq!(scene.objects[1].position[2], -1.);
+        assert_eq!(scene.objects[0], block);
+        Ok(())
     }
 
     #[test]

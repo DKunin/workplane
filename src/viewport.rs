@@ -5,7 +5,7 @@ use eframe::{
     egui,
     egui_wgpu::{self, wgpu},
 };
-use glam::{Mat4, Vec3, Vec4};
+use glam::{DVec3, Mat4, Vec3, Vec4};
 use wgpu::util::DeviceExt;
 
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -26,7 +26,9 @@ impl Vertex {
 
 pub struct DisplayMesh {
     pub index: usize,
-    pub facets: Vec<[Vec3; 3]>,
+    pub facets: Vec<[DVec3; 3]>,
+    pub bottom_z: f64,
+    pub dimensions: DVec3,
     pub min: Vec3,
     pub max: Vec3,
 }
@@ -40,7 +42,8 @@ pub fn vertices(meshes: &Meshes, color: impl Fn(usize) -> [f32; 4]) -> Arc<Vec<V
             .iter()
             .flat_map(|mesh| {
                 let base = color(mesh.index);
-                mesh.facets.iter().flat_map(move |&[a, b, c]| {
+                mesh.facets.iter().flat_map(move |triangle| {
+                    let [a, b, c] = triangle.map(|vertex| vertex.as_vec3());
                     let normal = (b - a).cross(c - a).normalize_or_zero();
                     let shade = 0.62 + 0.38 * normal.dot(light).max(0.);
                     let color = [base[0] * shade, base[1] * shade, base[2] * shade, base[3]];
@@ -73,17 +76,37 @@ impl Default for Camera {
     }
 }
 
+const VERTICAL_FOV: f32 = 0.66;
+
 impl Camera {
+    fn back(&self) -> Vec3 {
+        Vec3::new(
+            self.yaw.cos() * self.pitch.cos(),
+            self.yaw.sin() * self.pitch.cos(),
+            self.pitch.sin(),
+        )
+    }
+
+    pub fn orbit(&mut self, delta: egui::Vec2) {
+        self.yaw -= delta.x * 0.008;
+        self.pitch = (self.pitch + delta.y * 0.008).clamp(-1.565, 1.565);
+    }
+
+    pub fn units_per_point(&self, viewport_height: f32) -> f32 {
+        2. * self.distance * (VERTICAL_FOV / 2.).tan() / viewport_height.max(1.)
+    }
+
+    pub fn pan(&mut self, delta: egui::Vec2, viewport_height: f32) {
+        let back = self.back();
+        let right = Vec3::Z.cross(back).normalize();
+        let up = back.cross(right);
+        self.target += (-right * delta.x + up * delta.y) * self.units_per_point(viewport_height);
+    }
+
     pub fn matrix(&self, rect: egui::Rect) -> Mat4 {
-        let eye = self.target
-            + self.distance
-                * Vec3::new(
-                    self.yaw.cos() * self.pitch.cos(),
-                    self.yaw.sin() * self.pitch.cos(),
-                    self.pitch.sin(),
-                );
+        let eye = self.target + self.distance * self.back();
         Mat4::perspective_rh(
-            0.66,
+            VERTICAL_FOV,
             rect.width() / rect.height().max(1.),
             0.1,
             self.distance.max(100.) * 10.,
@@ -131,8 +154,42 @@ pub fn plane((origin, direction): (Vec3, Vec3), z: f32) -> Option<Vec3> {
     (0.0..2e6).contains(&t).then(|| origin + direction * t)
 }
 
-pub fn pick(meshes: &Meshes, (origin, direction): (Vec3, Vec3)) -> Option<usize> {
-    let mut nearest = f32::INFINITY;
+pub fn snap_vertex_on_plane(
+    meshes: &Meshes,
+    matrix: Mat4,
+    rect: egui::Rect,
+    pointer: egui::Pos2,
+    z: f64,
+) -> Option<DVec3> {
+    let mut distance = 10_f32.powi(2);
+    let mut snapped = None;
+    for &vertex in meshes.iter().flat_map(|mesh| mesh.facets.iter().flatten()) {
+        if (vertex.z - z).abs() <= 1e-8
+            && let Some(projected) = project(matrix, rect, vertex.as_vec3())
+        {
+            let distance_sq = (pointer - projected).length_sq();
+            if distance_sq < distance {
+                distance = distance_sq;
+                snapped = Some(vertex);
+            }
+        }
+    }
+    snapped
+}
+
+pub struct SurfaceHit {
+    pub index: usize,
+    pub horizontal_origin: Option<DVec3>,
+}
+
+pub fn pick(meshes: &Meshes, ray: (Vec3, Vec3)) -> Option<usize> {
+    pick_surface(meshes, ray).map(|hit| hit.index)
+}
+
+pub fn pick_surface(meshes: &Meshes, (origin, direction): (Vec3, Vec3)) -> Option<SurfaceHit> {
+    let origin = origin.as_dvec3();
+    let direction = direction.as_dvec3();
+    let mut nearest = f64::INFINITY;
     let mut hit = None;
     for mesh in meshes {
         for &[a, b, c] in &mesh.facets {
@@ -150,7 +207,12 @@ pub fn pick(meshes: &Meshes, (origin, direction): (Vec3, Vec3)) -> Option<usize>
             let t = other.dot(q) / determinant;
             if u >= 0. && v >= 0. && u + v <= 1. && t >= 0. && t < nearest {
                 nearest = t;
-                hit = Some(mesh.index);
+                let horizontal_origin = (edge.z.abs() <= 1e-8 && other.z.abs() <= 1e-8)
+                    .then(|| (origin + direction * t).with_z(a.z));
+                hit = Some(SurfaceHit {
+                    index: mesh.index,
+                    horizontal_origin,
+                });
             }
         }
     }
@@ -159,11 +221,13 @@ pub fn pick(meshes: &Meshes, (origin, direction): (Vec3, Vec3)) -> Option<usize>
 
 pub struct Viewport {
     pub matrix: Mat4,
+    pub workplane: Option<DVec3>,
     pub vertices: Arc<Vec<Vertex>>,
 }
 
 struct Gpu {
     grid: wgpu::Buffer,
+    workplane: Option<DVec3>,
     grid_count: u32,
     mesh: Option<(Arc<Vec<Vertex>>, wgpu::Buffer)>,
     faces: wgpu::RenderPipeline,
@@ -243,6 +307,22 @@ pub fn initialize(state: &egui_wgpu::RenderState) {
             cache: None,
         })
     };
+    let grid = grid_vertices(None);
+    let grid_count = grid.len() as u32;
+    state.renderer.write().callback_resources.insert(Gpu {
+        grid: buffer(device, &grid),
+        workplane: None,
+        grid_count,
+        mesh: None,
+        faces: pipeline(wgpu::PrimitiveTopology::TriangleList),
+        lines: pipeline(wgpu::PrimitiveTopology::LineList),
+        camera,
+        bind,
+    });
+}
+
+fn grid_vertices(workplane: Option<DVec3>) -> Vec<Vertex> {
+    let origin = workplane.unwrap_or_default().as_vec3();
     let mut grid = Vec::new();
     for i in -100..=100 {
         let p = i as f32 * 2.;
@@ -259,19 +339,15 @@ pub fn initialize(state: &egui_wgpu::RenderState) {
             [-200., p, -0.006],
             [200., p, -0.006],
         ] {
-            grid.push(Vertex::new(Vec3::from_array(point), c));
+            let color = if workplane.is_some() {
+                [c[0] * 1.8, c[1] * 0.94, c[2] * 0.51, 1.]
+            } else {
+                c
+            };
+            grid.push(Vertex::new(origin + Vec3::from_array(point), color));
         }
     }
-    let grid_count = grid.len() as u32;
-    state.renderer.write().callback_resources.insert(Gpu {
-        grid: buffer(device, &grid),
-        grid_count,
-        mesh: None,
-        faces: pipeline(wgpu::PrimitiveTopology::TriangleList),
-        lines: pipeline(wgpu::PrimitiveTopology::LineList),
-        camera,
-        bind,
-    });
+    grid
 }
 
 fn buffer(device: &wgpu::Device, vertices: &[Vertex]) -> wgpu::Buffer {
@@ -297,6 +373,11 @@ impl egui_wgpu::CallbackTrait for Viewport {
             0,
             bytemuck::cast_slice(&self.matrix.to_cols_array()),
         );
+        if gpu.workplane != self.workplane {
+            let grid = grid_vertices(self.workplane);
+            gpu.grid = buffer(device, &grid);
+            gpu.workplane = self.workplane;
+        }
         if self.vertices.is_empty() {
             gpu.mesh = None;
         } else if gpu
@@ -324,6 +405,49 @@ impl egui_wgpu::CallbackTrait for Viewport {
             pass.set_pipeline(&gpu.faces);
             pass.set_vertex_buffer(0, buffer.slice(..));
             pass.draw(0..vertices.len() as u32, 0..1);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn orbit_crosses_the_workplane_and_stops_before_both_poles() {
+        let mut camera = Camera::default();
+        camera.orbit(egui::vec2(0., -160.));
+        assert!(camera.pitch < 0.);
+        assert!((camera.target + camera.back() * camera.distance).z < 0.);
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(850., 600.));
+        assert!(ray(camera.matrix(rect), rect, rect.center()).1.z > 0.);
+        for (delta, expected) in [(1000., 1.565), (-1000., -1.565)] {
+            camera.orbit(egui::vec2(0., delta));
+            assert_eq!(camera.pitch, expected);
+            assert!(camera.matrix(rect).is_finite());
+        }
+    }
+
+    #[test]
+    fn pan_tracks_pointer_in_screen_space_at_any_camera_angle() {
+        let rect = egui::Rect::from_min_size(egui::pos2(30., 50.), egui::vec2(850., 550.));
+        let delta = egui::vec2(88., -64.);
+        for (yaw, pitch, distance) in [(-0.91, 0.62, 130.), (1.2, 1.565, 300.), (0., 0.04, 25.)] {
+            let mut camera = Camera {
+                yaw,
+                pitch,
+                distance,
+                ..Camera::default()
+            };
+            let world_point = camera.target;
+            let before = project(camera.matrix(rect), rect, world_point).unwrap();
+            camera.pan(delta, rect.height());
+            let after = project(camera.matrix(rect), rect, world_point).unwrap();
+            assert!((after - before - delta).length() < 0.01);
+            assert_eq!(
+                (camera.yaw, camera.pitch, camera.distance),
+                (yaw, pitch, distance)
+            );
         }
     }
 }
