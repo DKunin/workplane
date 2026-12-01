@@ -6,7 +6,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use glam::{DMat3, DQuat, DVec3};
+use glam::{DMat3, DQuat, DVec2, DVec3};
 use manifold_rust::{
     linalg::{Mat3x4, Vec3 as KernelVec},
     manifold::Manifold,
@@ -50,6 +50,19 @@ pub enum Shape {
     Group(Vec<Object>),
 }
 
+#[derive(Clone, Copy)]
+pub struct Footprint {
+    pub min: DVec3,
+    pub span: DVec2,
+    pub basis: DMat3,
+}
+
+impl Footprint {
+    pub fn point(self, fraction: DVec2) -> DVec3 {
+        self.min + self.basis * (self.span * fraction).extend(0.)
+    }
+}
+
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub struct Mesh {
     pub vertices: Vec<[f32; 3]>,
@@ -81,7 +94,7 @@ impl Object {
         }
     }
 
-    pub fn can_resize_footprint(&self) -> bool {
+    fn has_untransformed_dimensions(&self) -> bool {
         self.stretch.is_none()
             && self.rotation == [0.; 3]
             && matches!(self.shape, Shape::Box { .. } | Shape::Cylinder { .. })
@@ -111,18 +124,94 @@ impl Object {
         if target == height {
             return Ok(());
         }
-        if self.can_resize_footprint() && (0.1..=10000.).contains(&target) {
+        if self.has_untransformed_dimensions() && (0.1..=10000.).contains(&target) {
             self.dimensions_mut().expect("primitive dimensions")[2] = target;
             return Ok(());
         }
-        let factor = target / height;
-        let z = bottom + factor * (self.position[2] - bottom);
-        ensure!(z.abs() <= 1e6, "Resized shape is outside the work area");
-        // Express the world-Z stretch in the object's local coordinate system.
+        self.stretch_world(
+            DVec3::new(0., 0., bottom),
+            DMat3::from_diagonal(DVec3::new(1., 1., target / height)),
+        )
+    }
+
+    pub fn resize_footprint(
+        &mut self,
+        footprint: Footprint,
+        directions: DVec2,
+        movement: DVec2,
+        snap: f64,
+        centered: bool,
+    ) -> Result<()> {
+        let span = footprint.span;
+        ensure!(
+            span.is_finite() && span.min_element() > 0.,
+            "Invalid footprint"
+        );
+        let orientation = DMat3::from_quat(self.orientation());
+        let local = self.stretch.is_none()
+            && matches!(self.shape, Shape::Box { .. } | Shape::Cylinder { .. })
+            && orientation.abs_diff_eq(footprint.basis, 1e-10);
+        let original = if local {
+            DVec3::from_array(*self.dimensions_mut().expect("primitive dimensions")).truncate()
+        } else {
+            span
+        };
+        let min_size = original.min(DVec2::splat(0.1));
+        let max_size = original.max(DVec2::splat(10_000.));
+        let (anchor, targets) = if centered {
+            let diagonal = directions * span * 0.5;
+            let fraction = movement.dot(diagonal) / diagonal.length_squared();
+            let largest = span.max_element();
+            let snapped = ((fraction * largest / snap).round() * snap) / largest;
+            let factor = (1. + snapped).clamp(
+                (min_size / original).max_element(),
+                (max_size / original).min_element(),
+            );
+            (
+                footprint.point(DVec2::splat(0.5)),
+                (original * factor).clamp(min_size, max_size),
+            )
+        } else {
+            let anchor = footprint.point((DVec2::ONE - directions) * 0.5);
+            let movement = (movement / snap).round() * snap;
+            let targets = original + directions * movement * (original / span);
+            (anchor, targets.clamp(min_size, max_size))
+        };
+        if targets == original {
+            return Ok(());
+        }
+        let scale = DMat3::from_diagonal((targets / original).extend(1.));
+        let stretch = footprint.basis * scale * footprint.basis.transpose();
+        if local {
+            let position = Self::scaled_position(self.position, anchor, stretch)?;
+            let size = self.dimensions_mut().expect("primitive dimensions");
+            size[..2].copy_from_slice(&targets.to_array());
+            self.position = position;
+            Ok(())
+        } else {
+            self.stretch_world(anchor, stretch)
+        }
+    }
+
+    fn scaled_position(position: [f64; 3], anchor: DVec3, stretch: DMat3) -> Result<[f64; 3]> {
+        let position = DVec3::from_array(position);
+        let next = position + (stretch - DMat3::IDENTITY) * (position - anchor);
+        ensure!(
+            next.is_finite() && next.abs().max_element() <= 1e6,
+            "Resized shape is outside the work area"
+        );
+        Ok(next.to_array())
+    }
+
+    fn stretch_world(&mut self, anchor: DVec3, stretch: DMat3) -> Result<()> {
+        if stretch == DMat3::IDENTITY {
+            return Ok(());
+        }
+        let position = Self::scaled_position(self.position, anchor, stretch)?;
+        // Express the world stretch in the object's local coordinate system.
         let rotation = DMat3::from_quat(self.orientation());
-        let scale = DMat3::from_diagonal(DVec3::new(1., 1., factor));
-        self.set_stretch(rotation.transpose() * scale * rotation * self.stretch_matrix());
-        self.position[2] = z;
+        self.set_stretch(rotation.transpose() * stretch * rotation * self.stretch_matrix());
+        self.position = position;
         Ok(())
     }
 
@@ -451,6 +540,43 @@ mod tests {
             "actual {}, expected {expected}",
             body.volume()
         );
+    }
+
+    #[test]
+    fn corner_resize_keeps_the_opposite_bounds_for_cylinders_and_rotated_groups() -> Result<()> {
+        let cylinder = Object::new(
+            Shape::Cylinder {
+                size: [18., 23., 11.],
+                sides: 15,
+            },
+            [6., 4., 7.],
+        );
+        let (block, cutter) = through_hole();
+        let mut grouped = group(vec![block, cutter])?;
+        grouped.rotation = [20., 15., 30.];
+
+        for mut object in [cylinder, grouped] {
+            let before = object.solid()?.bounding_box();
+            let min = DVec3::new(before.min.x, before.min.y, before.min.z);
+            let max = DVec3::new(before.max.x, before.max.y, before.max.z);
+            object.resize_footprint(
+                Footprint {
+                    min,
+                    span: (max - min).truncate(),
+                    basis: DMat3::IDENTITY,
+                },
+                DVec2::new(-1., 1.),
+                DVec2::new(-3., 5.),
+                1.,
+                false,
+            )?;
+            let after = object.solid()?.bounding_box();
+            let actual_min = DVec3::new(after.min.x, after.min.y, after.min.z);
+            let actual_max = DVec3::new(after.max.x, after.max.y, after.max.z);
+            assert!(actual_min.distance(min - DVec3::new(3., 0., 0.)) < 1e-8);
+            assert!(actual_max.distance(max + DVec3::new(0., 5., 0.)) < 1e-8);
+        }
+        Ok(())
     }
 
     #[test]

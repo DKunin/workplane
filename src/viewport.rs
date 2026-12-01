@@ -5,8 +5,10 @@ use eframe::{
     egui,
     egui_wgpu::{self, wgpu},
 };
-use glam::{DVec3, Mat4, Vec3, Vec4};
+use glam::{DMat3, DVec2, DVec3, Mat4, Vec3, Vec4};
 use wgpu::util::DeviceExt;
+
+use crate::model::Footprint;
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
@@ -27,10 +29,110 @@ impl Vertex {
 pub struct DisplayMesh {
     pub index: usize,
     pub facets: Vec<[DVec3; 3]>,
-    pub bottom_z: f64,
+    pub bounds_min: DVec3,
     pub dimensions: DVec3,
     pub min: Vec3,
     pub max: Vec3,
+}
+
+impl DisplayMesh {
+    pub fn footprint(&self, plane: Workplane) -> Footprint {
+        if plane.basis == DMat3::IDENTITY {
+            return Footprint {
+                min: self.bounds_min,
+                span: self.dimensions.truncate(),
+                basis: plane.basis,
+            };
+        }
+        let to_local = plane.basis.transpose();
+        let mut min = DVec3::splat(f64::INFINITY);
+        let mut max = DVec3::splat(f64::NEG_INFINITY);
+        for &vertex in self.facets.iter().flatten() {
+            let point = to_local * (vertex - plane.origin);
+            min = min.min(point);
+            max = max.max(point);
+        }
+        Footprint {
+            min: plane.origin + plane.basis * min,
+            span: (max - min).truncate(),
+            basis: plane.basis,
+        }
+    }
+
+    pub fn clearance(&self, plane: Workplane) -> f64 {
+        if plane.normal() == DVec3::Z {
+            return self.bounds_min.z - plane.origin.z;
+        }
+        self.facets
+            .iter()
+            .flatten()
+            .map(|&vertex| plane.signed_distance(vertex))
+            .reduce(f64::min)
+            .expect("display mesh has facets")
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub struct Workplane {
+    pub origin: DVec3,
+    pub basis: DMat3,
+}
+
+impl Default for Workplane {
+    fn default() -> Self {
+        Self {
+            origin: DVec3::ZERO,
+            basis: DMat3::IDENTITY,
+        }
+    }
+}
+
+impl Workplane {
+    pub fn from_face(origin: DVec3, normal: DVec3) -> Self {
+        let reference = if normal.x.abs() > 0.9 {
+            DVec3::Y
+        } else {
+            DVec3::X
+        };
+        let u = (reference - normal * reference.dot(normal)).normalize();
+        Self {
+            origin,
+            basis: DMat3::from_cols(u, normal.cross(u), normal),
+        }
+    }
+
+    pub fn normal(self) -> DVec3 {
+        self.basis.z_axis
+    }
+
+    pub fn signed_distance(self, point: DVec3) -> f64 {
+        (point - self.origin).dot(self.normal())
+    }
+
+    pub fn coordinates(self, point: DVec3) -> DVec2 {
+        (self.basis.transpose() * (point - self.origin)).truncate()
+    }
+
+    pub fn point(self, coordinates: DVec2) -> DVec3 {
+        self.origin + self.vector(coordinates)
+    }
+
+    pub fn vector(self, coordinates: DVec2) -> DVec3 {
+        self.basis * coordinates.extend(0.)
+    }
+
+    pub fn intersect(self, (origin, direction): (Vec3, Vec3)) -> Option<DVec2> {
+        let origin = origin.as_dvec3();
+        let direction = direction.as_dvec3();
+        let cosine = direction.dot(self.normal());
+        if cosine.abs() < 1e-8 {
+            return None;
+        }
+        let t = -self.signed_distance(origin) / cosine;
+        (0.0..2e6)
+            .contains(&t)
+            .then(|| self.coordinates(origin + direction * t))
+    }
 }
 
 pub type Meshes = Vec<DisplayMesh>;
@@ -159,12 +261,12 @@ pub fn snap_vertex_on_plane(
     matrix: Mat4,
     rect: egui::Rect,
     pointer: egui::Pos2,
-    z: f64,
+    plane: Workplane,
 ) -> Option<DVec3> {
     let mut distance = 10_f32.powi(2);
     let mut snapped = None;
     for &vertex in meshes.iter().flat_map(|mesh| mesh.facets.iter().flatten()) {
-        if (vertex.z - z).abs() <= 1e-8
+        if plane.signed_distance(vertex).abs() <= 1e-8
             && let Some(projected) = project(matrix, rect, vertex.as_vec3())
         {
             let distance_sq = (pointer - projected).length_sq();
@@ -179,7 +281,7 @@ pub fn snap_vertex_on_plane(
 
 pub struct SurfaceHit {
     pub index: usize,
-    pub horizontal_origin: Option<DVec3>,
+    pub plane: Workplane,
 }
 
 pub fn pick(meshes: &Meshes, ray: (Vec3, Vec3)) -> Option<usize> {
@@ -207,11 +309,11 @@ pub fn pick_surface(meshes: &Meshes, (origin, direction): (Vec3, Vec3)) -> Optio
             let t = other.dot(q) / determinant;
             if u >= 0. && v >= 0. && u + v <= 1. && t >= 0. && t < nearest {
                 nearest = t;
-                let horizontal_origin = (edge.z.abs() <= 1e-8 && other.z.abs() <= 1e-8)
-                    .then(|| (origin + direction * t).with_z(a.z));
+                let point = a + edge * u + other * v;
+                let normal = edge.cross(other).normalize();
                 hit = Some(SurfaceHit {
                     index: mesh.index,
-                    horizontal_origin,
+                    plane: Workplane::from_face(point, normal),
                 });
             }
         }
@@ -221,13 +323,13 @@ pub fn pick_surface(meshes: &Meshes, (origin, direction): (Vec3, Vec3)) -> Optio
 
 pub struct Viewport {
     pub matrix: Mat4,
-    pub workplane: Option<DVec3>,
+    pub workplane: Option<Workplane>,
     pub vertices: Arc<Vec<Vertex>>,
 }
 
 struct Gpu {
     grid: wgpu::Buffer,
-    workplane: Option<DVec3>,
+    workplane: Option<Workplane>,
     grid_count: u32,
     mesh: Option<(Arc<Vec<Vertex>>, wgpu::Buffer)>,
     faces: wgpu::RenderPipeline,
@@ -321,11 +423,11 @@ pub fn initialize(state: &egui_wgpu::RenderState) {
     });
 }
 
-fn grid_vertices(workplane: Option<DVec3>) -> Vec<Vertex> {
-    let origin = workplane.unwrap_or_default().as_vec3();
+fn grid_vertices(workplane: Option<Workplane>) -> Vec<Vertex> {
+    let plane = workplane.unwrap_or_default();
     let mut grid = Vec::new();
     for i in -100..=100 {
-        let p = i as f32 * 2.;
+        let p = f64::from(i) * 2.;
         let c = if i == 0 {
             [0.27, 0.45, 0.54, 1.]
         } else if i % 5 == 0 {
@@ -344,7 +446,10 @@ fn grid_vertices(workplane: Option<DVec3>) -> Vec<Vertex> {
             } else {
                 c
             };
-            grid.push(Vertex::new(origin + Vec3::from_array(point), color));
+            grid.push(Vertex::new(
+                (plane.origin + plane.basis * DVec3::from_array(point)).as_vec3(),
+                color,
+            ));
         }
     }
     grid

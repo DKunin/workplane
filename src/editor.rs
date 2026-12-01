@@ -4,12 +4,12 @@ use eframe::{
     egui::{self, Color32, Key, PointerButton, RichText},
     egui_wgpu,
 };
-use glam::{DVec2, DVec3, Vec3};
+use glam::{DMat3, DQuat, DVec2, DVec3, Vec3};
 use rfd::{FileDialog, MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
 
 use crate::{
-    model::{self, AlignAxis, AlignPoint, Object, Scene, Shape},
-    viewport::{self, Camera, DisplayMesh, Meshes, Vertex},
+    model::{self, AlignAxis, AlignPoint, Footprint, Object, Scene, Shape},
+    viewport::{self, Camera, DisplayMesh, Meshes, Vertex, Workplane},
 };
 
 const BACKGROUND: Color32 = Color32::from_rgb(25, 34, 41);
@@ -46,13 +46,28 @@ impl Primitive {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Handle {
-    Footprint,
+    Corner([bool; 2]),
+    Edge { axis: usize, high: bool },
     Height,
     Lift,
     Turn,
 }
 
 impl Handle {
+    fn footprint_directions(self) -> Option<DVec2> {
+        match self {
+            Self::Corner(high) => Some(DVec2::from_array(
+                high.map(|high| if high { 1. } else { -1. }),
+            )),
+            Self::Edge { axis, high } => {
+                let mut direction = DVec2::ZERO;
+                direction[axis] = if high { 1. } else { -1. };
+                Some(direction)
+            }
+            _ => None,
+        }
+    }
+
     fn radius(self) -> f32 {
         if matches!(self, Self::Lift | Self::Height) {
             14.
@@ -62,15 +77,19 @@ impl Handle {
     }
 }
 
+const FOOTPRINT_CORNERS: [[bool; 2]; 4] =
+    [[false, false], [true, false], [true, true], [false, true]];
+
 enum Gesture {
     Move {
-        z: f32,
+        plane: Workplane,
     },
     Handle {
         index: usize,
         control: Handle,
-        bottom_z: f64,
-        height: f64,
+        bounds_min: DVec3,
+        dimensions: DVec3,
+        footprint: Option<Footprint>,
     },
 }
 
@@ -86,7 +105,7 @@ pub struct Editor {
     path: Option<PathBuf>,
     selection: BTreeSet<usize>,
     align_reference: Option<usize>,
-    workplane: Option<DVec3>,
+    workplane: Option<Workplane>,
     picking_workplane: bool,
     ruler: Option<DVec2>,
     picking_ruler: bool,
@@ -181,7 +200,7 @@ impl Editor {
                     self.meshes.push(DisplayMesh {
                         index,
                         facets: model::triangles(&body).collect(),
-                        bottom_z: bbox.min.z,
+                        bounds_min: DVec3::new(bbox.min.x, bbox.min.y, bbox.min.z),
                         dimensions: DVec3::new(
                             bbox.max.x - bbox.min.x,
                             bbox.max.y - bbox.min.y,
@@ -246,20 +265,21 @@ impl Editor {
         });
     }
 
-    fn workplane_origin(&self) -> DVec3 {
+    fn active_workplane(&self) -> Workplane {
         self.workplane.unwrap_or_default()
     }
 
-    fn set_workplane(&mut self, origin: Option<DVec3>) {
-        if self.workplane != origin {
+    fn set_workplane(&mut self, plane: Option<Workplane>) {
+        if self.workplane != plane {
             self.ruler = None;
         }
-        self.workplane = origin;
+        self.workplane = plane;
         self.picking_workplane = false;
         self.picking_ruler = false;
-        match origin {
-            Some(origin) => self.set_status(format!("Workplane Z = {:.3} mm", origin.z)),
-            None => self.set_status("Workplane reset to ground"),
+        if plane.is_some() {
+            self.set_status("Workplane set on face");
+        } else {
+            self.set_status("Workplane reset to ground");
         }
     }
 
@@ -269,7 +289,7 @@ impl Editor {
             self.pan_mode = false;
             self.align_reference = None;
             self.picking_ruler = false;
-            self.set_status("Click a horizontal solid face or empty space for ground");
+            self.set_status("Click a face or empty space for ground");
         } else {
             self.set_status("Workplane pick cancelled");
         }
@@ -288,55 +308,45 @@ impl Editor {
     }
 
     fn pick_ruler(&mut self, matrix: glam::Mat4, rect: egui::Rect, pointer: egui::Pos2) {
-        let origin = self.workplane_origin();
-        let vertex = viewport::snap_vertex_on_plane(&self.meshes, matrix, rect, pointer, origin.z);
-        let datum = vertex.map(|vertex| vertex.truncate()).or_else(|| {
-            let hit = viewport::ray(matrix, rect, pointer);
-            viewport::plane(hit, origin.z as f32).map(|point| {
-                let origin = origin.truncate();
-                origin + ((point.as_dvec3().truncate() - origin) / self.snap).round() * self.snap
-            })
+        let plane = self.active_workplane();
+        let vertex = viewport::snap_vertex_on_plane(&self.meshes, matrix, rect, pointer, plane);
+        let datum = vertex.map(|vertex| plane.coordinates(vertex)).or_else(|| {
+            plane
+                .intersect(viewport::ray(matrix, rect, pointer))
+                .map(|point| (point / self.snap).round() * self.snap)
         });
         if let Some(datum) = datum {
             self.ruler = Some(datum);
             self.picking_ruler = false;
-            self.set_status("Ruler set · X and Y offsets appear in Selection");
+            self.set_status("Ruler set · Offsets appear in Selection");
         } else {
             self.fail(anyhow::anyhow!("Point the camera toward the workplane"));
         }
     }
 
     fn pick_workplane(&mut self, ray: (Vec3, Vec3)) {
-        match viewport::pick_surface(&self.meshes, ray) {
-            Some(hit) => {
-                if let Some(origin) = hit
-                    .horizontal_origin
-                    .filter(|_| !self.scene.objects[hit.index].hole)
-                {
-                    self.set_workplane(Some(origin));
-                } else {
-                    self.fail(anyhow::anyhow!("Choose a horizontal solid face"));
-                }
-            }
-            None => self.set_workplane(None),
-        }
+        self.set_workplane(viewport::pick_surface(&self.meshes, ray).map(|hit| hit.plane));
     }
 
-    fn place_primitive(&mut self, primitive: Primitive, position: DVec3) {
-        if position
-            .to_array()
-            .iter()
-            .all(|coordinate| coordinate.abs() <= 1e6)
-        {
-            self.add(primitive.object(position.to_array()));
+    fn place_primitive(&mut self, primitive: Primitive, coordinates: DVec2) {
+        let plane = self.active_workplane();
+        let position = plane.point(coordinates);
+        if position.is_finite() && position.abs().max_element() <= 1e6 {
+            let mut object = primitive.object(position.to_array());
+            if plane.basis != DMat3::IDENTITY {
+                let rotation = DQuat::from_mat3(&plane.basis);
+                let (z, y, x) = rotation.to_euler(glam::EulerRot::ZYX);
+                object.rotation = [x.to_degrees(), y.to_degrees(), z.to_degrees()];
+            }
+            self.add(object);
         } else {
             self.fail(anyhow::anyhow!("Shape is outside the work area"));
         }
     }
 
     fn add_primitive(&mut self, primitive: Primitive) {
-        if let Some(origin) = self.workplane {
-            self.place_primitive(primitive, origin);
+        if self.workplane.is_some() {
+            self.place_primitive(primitive, DVec2::ZERO);
             return;
         }
         let x = self
@@ -434,24 +444,31 @@ impl Editor {
     }
 
     fn drop_to_plane(&mut self) {
-        let heights: Vec<_> = self
+        let plane = self.active_workplane();
+        let selection: Vec<_> = self
             .meshes
             .iter()
             .filter(|mesh| self.selection.contains(&mesh.index))
-            .map(|mesh| (mesh.index, mesh.bottom_z))
+            .map(|mesh| (mesh.index, mesh.clearance(plane)))
             .collect();
-        if let Some(bottom) = heights.iter().map(|(_, z)| *z).reduce(f64::min) {
-            let offset = self.workplane_origin().z - bottom;
-            if heights
+        if let Some(bottom) = selection
+            .iter()
+            .map(|&(_, clearance)| clearance)
+            .reduce(f64::min)
+            && bottom.abs() > 1e-9
+        {
+            let offset = plane.normal() * -bottom;
+            let position = |object: &Object| DVec3::from_array(object.position) + offset;
+            if selection
                 .iter()
-                .any(|&(index, _)| (self.scene.objects[index].position[2] + offset).abs() > 1e6)
+                .any(|&(i, _)| position(&self.scene.objects[i]).abs().max_element() > 1e6)
             {
                 self.fail(anyhow::anyhow!("Dropped shape is outside the work area"));
                 return;
             }
             self.change(|app| {
-                for (i, _) in heights {
-                    app.scene.objects[i].position[2] += offset;
+                for (i, _) in selection {
+                    app.scene.objects[i].position = position(&app.scene.objects[i]).to_array();
                 }
             });
         }
@@ -677,12 +694,17 @@ impl Editor {
             i32::from(pressed(Key::ArrowUp)) - i32::from(pressed(Key::ArrowDown)),
         ];
         if offset != [0, 0] {
+            let distance = self.snap * if shift { 10. } else { 1. };
+            let offset = self
+                .active_workplane()
+                .vector(DVec2::from_array(offset.map(f64::from)))
+                * distance;
             self.change(|app| {
                 for &i in &app.selection {
-                    for (axis, delta) in offset.into_iter().enumerate() {
-                        app.scene.objects[i].position[axis] +=
-                            f64::from(delta) * app.snap * if shift { 10. } else { 1. };
-                    }
+                    let position = DVec3::from_array(app.scene.objects[i].position) + offset;
+                    app.scene.objects[i].position = position
+                        .clamp(DVec3::splat(-1e6), DVec3::splat(1e6))
+                        .to_array();
                 }
             });
         }
@@ -939,11 +961,24 @@ impl Editor {
 
     fn properties(&mut self, ui: &mut egui::Ui, i: usize) {
         let before = self.scene.clone();
-        let object = &mut self.scene.objects[i];
-        let (labels, zeros) = match self.ruler {
-            Some(datum) => (["X offset", "Y offset", "Lift Z"], [datum.x, datum.y, 0.]),
-            None => (["X", "Y", "Lift Z"], [0.; 3]),
+        let plane = self.active_workplane();
+        let (labels, axes, zeros) = match self.ruler {
+            Some(datum) if plane.normal() == DVec3::Z => {
+                let datum = plane.point(datum);
+                (
+                    ["X offset", "Y offset", "Lift Z"],
+                    DMat3::IDENTITY,
+                    datum.with_z(0.),
+                )
+            }
+            Some(datum) => (
+                ["U offset", "V offset", "Normal offset"],
+                plane.basis,
+                plane.basis.transpose() * plane.point(datum),
+            ),
+            None => (["X", "Y", "Lift Z"], DMat3::IDENTITY, DVec3::ZERO),
         };
+        let object = &mut self.scene.objects[i];
         let mut changed = false;
         let mut active = false;
         let mut edit = |response: egui::Response| {
@@ -973,18 +1008,23 @@ impl Editor {
                     edit(ui.add(egui::DragValue::new(sides).range(8..=128)));
                     ui.end_row();
                 }
-                for ((axis, value), zero) in labels.into_iter().zip(&mut object.position).zip(zeros)
-                {
-                    ui.label(axis);
+                for (index, label) in labels.into_iter().enumerate() {
+                    ui.label(label);
+                    let axis = axes.col(index);
+                    let zero = zeros[index];
                     let response = ui.add(
                         egui::DragValue::from_get_set(|offset| {
+                            let position = DVec3::from_array(object.position);
+                            let previous = position.dot(axis) - zero;
                             if let Some(offset) = offset {
-                                *value = offset + zero;
+                                let next = position + axis * (offset - previous);
+                                if next.is_finite() && next.abs().max_element() <= 1e6 {
+                                    object.position = next.to_array();
+                                }
                             }
-                            *value - zero
+                            DVec3::from_array(object.position).dot(axis) - zero
                         })
                         .speed(0.25)
-                        .range((-1e6 - zero)..=(1e6 - zero))
                         .suffix(" mm"),
                     );
                     edit(response);
@@ -1071,14 +1111,26 @@ impl Editor {
         let matrix = self.camera.matrix(rect);
         let hit = |p| viewport::ray(matrix, rect, p);
         let handles = self.handles(matrix, rect);
-        let over_vertical_handle = handles.as_ref().is_some_and(|(_, handles)| {
-            handles.iter().any(|&(control, pos)| {
-                matches!(control, Handle::Lift | Handle::Height)
-                    && hover.is_some_and(|pointer| pointer.distance(pos) <= control.radius())
-            })
-        });
-        if response.hovered() && over_vertical_handle && !grab {
-            ctx.set_cursor_icon(egui::CursorIcon::ResizeVertical);
+        let handle_at = |pointer: egui::Pos2| {
+            let (index, handles) = handles.as_ref()?;
+            handles
+                .iter()
+                .filter_map(|&(control, pos)| {
+                    let distance = pointer.distance(pos);
+                    (distance <= control.radius()).then_some((control, distance))
+                })
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .map(|(control, _)| (*index, control))
+        };
+        let hovered_handle = hover.and_then(handle_at).map(|(_, control)| control);
+        if response.hovered()
+            && !grab
+            && let Some(control) = hovered_handle
+        {
+            ctx.set_cursor_icon(match control {
+                Handle::Height | Handle::Lift => egui::CursorIcon::ResizeVertical,
+                Handle::Corner(_) | Handle::Edge { .. } | Handle::Turn => egui::CursorIcon::Grab,
+            });
         }
         if !grab
             && response.clicked_by(PointerButton::Primary)
@@ -1089,7 +1141,7 @@ impl Editor {
                 self.pick_workplane(ray);
             } else if self.picking_ruler {
                 self.pick_ruler(matrix, rect, pointer);
-            } else if !over_vertical_handle {
+            } else if hovered_handle.is_none() {
                 let picked = viewport::pick(&self.meshes, ray);
                 if self.align_reference.is_some() && !extend {
                     if let Some(index) = picked.filter(|index| self.selection.contains(index)) {
@@ -1107,11 +1159,7 @@ impl Editor {
             && response.drag_started_by(PointerButton::Primary)
             && let Some(pointer) = ctx.input(|i| i.pointer.press_origin())
         {
-            if let Some((index, handles)) = handles
-                && let Some((control, _)) = handles
-                    .into_iter()
-                    .find(|&(control, point)| point.distance(pointer) <= control.radius())
-            {
+            if let Some((index, control)) = handle_at(pointer) {
                 let mesh = self
                     .meshes
                     .iter()
@@ -1123,8 +1171,11 @@ impl Editor {
                     gesture: Gesture::Handle {
                         index,
                         control,
-                        bottom_z: mesh.bottom_z,
-                        height: mesh.dimensions.z,
+                        bounds_min: mesh.bounds_min,
+                        dimensions: mesh.dimensions,
+                        footprint: control
+                            .footprint_directions()
+                            .map(|_| mesh.footprint(self.active_workplane())),
                     },
                 });
             } else if let Some(index) = viewport::pick(&self.meshes, hit(pointer)) {
@@ -1136,42 +1187,41 @@ impl Editor {
                         start: pointer,
                         scene: self.scene.clone(),
                         gesture: Gesture::Move {
-                            z: self.scene.objects[index].position[2] as f32,
+                            plane: Workplane {
+                                origin: DVec3::from_array(self.scene.objects[index].position),
+                                ..self.active_workplane()
+                            },
                         },
                     });
                 }
             }
         }
-        let vertical_handle_released = response.drag_stopped_by(PointerButton::Primary)
+        let resize_or_lift_released = response.drag_stopped_by(PointerButton::Primary)
             && matches!(
                 self.drag.as_ref().map(|drag| &drag.gesture),
                 Some(Gesture::Handle {
-                    control: Handle::Lift | Handle::Height,
+                    control: Handle::Lift
+                        | Handle::Height
+                        | Handle::Corner(_)
+                        | Handle::Edge { .. },
                     ..
                 })
             );
-        if (response.dragged_by(PointerButton::Primary) || vertical_handle_released)
+        if (response.dragged_by(PointerButton::Primary) || resize_or_lift_released)
             && let Some(pointer) = hover
         {
-            self.update_drag(pointer, matrix, rect);
+            self.update_drag(pointer, matrix, rect, extend);
         }
         if response.drag_stopped_by(PointerButton::Primary)
             && let Some(drag) = self.drag.take()
         {
             self.checkpoint(drag.scene);
         }
-        let origin = self.workplane_origin();
+        let plane = self.active_workplane();
         if let Some(primitive) = response.dnd_release_payload::<Primitive>()
-            && let Some(point) =
-                hover.and_then(|pointer| viewport::plane(hit(pointer), origin.z as f32))
+            && let Some(point) = hover.and_then(|pointer| plane.intersect(hit(pointer)))
         {
-            let snap = |value: f32, origin: f64| {
-                origin + ((f64::from(value) - origin) / self.snap).round() * self.snap
-            };
-            self.place_primitive(
-                *primitive,
-                DVec3::new(snap(point.x, origin.x), snap(point.y, origin.y), origin.z),
-            );
+            self.place_primitive(*primitive, (point / self.snap).round() * self.snap);
         }
 
         ui.painter().rect_filled(rect, 0., BACKGROUND);
@@ -1185,7 +1235,7 @@ impl Editor {
         ));
         self.selection_guides(ui, matrix, rect);
         if let Some(datum) = self.ruler
-            && let Some(point) = viewport::project(matrix, rect, datum.extend(origin.z).as_vec3())
+            && let Some(point) = viewport::project(matrix, rect, plane.point(datum).as_vec3())
         {
             let painter = ui.painter().with_clip_rect(rect);
             painter.circle_filled(point, 4., RULER);
@@ -1218,7 +1268,7 @@ impl Editor {
                     }
                     if ui
                         .selectable_label(self.picking_workplane, "Workplane")
-                        .on_hover_text("Pick a horizontal face · W")
+                        .on_hover_text("Pick a face · W")
                         .clicked()
                     {
                         self.toggle_workplane_picker();
@@ -1285,77 +1335,111 @@ impl Editor {
                 handles.push((Handle::Height, top + egui::vec2(32., 0.)));
             }
         }
-        let mut world_handles = vec![(
-            Handle::Turn,
-            Vec3::new(mesh.min.x - 6., mesh.max.y + 6., mesh.min.z),
-        )];
-        let object = &self.scene.objects[index];
-        if object.can_resize_footprint() {
-            world_handles.push((
-                Handle::Footprint,
-                Vec3::new(mesh.max.x, mesh.min.y, mesh.min.z),
-            ));
+        let turn = Vec3::new(mesh.min.x - 6., mesh.max.y + 6., mesh.min.z);
+        if let Some(position) = viewport::project(matrix, rect, turn) {
+            handles.push((Handle::Turn, position));
         }
-        handles.extend(world_handles.into_iter().filter_map(|(handle, point)| {
-            viewport::project(matrix, rect, point).map(|pos| (handle, pos))
-        }));
+        let footprint = mesh.footprint(self.active_workplane());
+        if footprint.span.min_element() > 0. {
+            let corners = FOOTPRINT_CORNERS.map(Handle::Corner);
+            let edges = [0, 1]
+                .into_iter()
+                .flat_map(|axis| [false, true].map(|high| Handle::Edge { axis, high }));
+            handles.extend(corners.into_iter().chain(edges).filter_map(|control| {
+                let direction = control.footprint_directions().expect("footprint handle");
+                let point = footprint.point((DVec2::ONE + direction) * 0.5);
+                viewport::project(matrix, rect, point.as_vec3()).map(|pos| (control, pos))
+            }));
+        }
         Some((index, handles))
     }
 
-    fn update_drag(&mut self, pointer: egui::Pos2, matrix: glam::Mat4, rect: egui::Rect) {
+    fn update_drag(
+        &mut self,
+        pointer: egui::Pos2,
+        matrix: glam::Mat4,
+        rect: egui::Rect,
+        shift: bool,
+    ) {
         let Some(drag) = &self.drag else {
             return;
         };
         let ray = |p| viewport::ray(matrix, rect, p);
-        let plane_delta =
-            |z| Some(viewport::plane(ray(pointer), z)? - viewport::plane(ray(drag.start), z)?);
         let snap = |value: f64| (value / self.snap).round() * self.snap;
         let mut changed = false;
         match drag.gesture {
-            Gesture::Move { z } => {
-                let Some(delta) = plane_delta(z) else {
+            Gesture::Move { plane } => {
+                let (Some(start), Some(end)) = (
+                    plane.intersect(ray(drag.start)),
+                    plane.intersect(ray(pointer)),
+                ) else {
                     return;
                 };
+                let delta = plane.vector(((end - start) / self.snap).round() * self.snap);
                 for &index in &self.selection {
-                    for (axis, value) in delta.to_array().into_iter().take(2).enumerate() {
-                        let next = (drag.scene.objects[index].position[axis]
-                            + snap(f64::from(value)))
-                        .clamp(-1e6, 1e6);
-                        changed |= next != self.scene.objects[index].position[axis];
-                        self.scene.objects[index].position[axis] = next;
-                    }
+                    let start = DVec3::from_array(drag.scene.objects[index].position);
+                    let next = (start + delta)
+                        .clamp(DVec3::splat(-1e6), DVec3::splat(1e6))
+                        .to_array();
+                    changed |= next != self.scene.objects[index].position;
+                    self.scene.objects[index].position = next;
                 }
             }
             Gesture::Handle {
                 index,
                 control,
-                bottom_z,
-                height,
+                bounds_min,
+                dimensions,
+                footprint,
             } => {
                 let mut next = drag.scene.objects[index].clone();
                 let pivot = Vec3::from_array(next.position.map(|p| p as f32));
                 match control {
-                    Handle::Footprint => {
-                        let Some(delta) = plane_delta(pivot.z) else {
+                    Handle::Corner(_) | Handle::Edge { .. } => {
+                        let footprint = footprint.expect("footprint drag");
+                        let plane = Workplane {
+                            origin: footprint.min,
+                            basis: footprint.basis,
+                        };
+                        let (Some(start), Some(end)) = (
+                            plane.intersect(ray(drag.start)),
+                            plane.intersect(ray(pointer)),
+                        ) else {
                             return;
                         };
-                        let size = next.dimensions_mut().expect("primitive footprint");
-                        size[0] = (size[0] + snap(f64::from(2. * delta.x))).clamp(0.1, 10000.);
-                        size[1] = (size[1] - snap(f64::from(2. * delta.y))).clamp(0.1, 10000.);
+                        let directions = control
+                            .footprint_directions()
+                            .expect("footprint directions");
+                        let centered = shift && matches!(control, Handle::Corner(_));
+                        if let Err(error) = next.resize_footprint(
+                            footprint,
+                            directions,
+                            end - start,
+                            self.snap,
+                            centered,
+                        ) {
+                            self.fail(error);
+                            return;
+                        }
                     }
                     Handle::Lift => {
                         let delta = snap(f64::from(
                             (drag.start.y - pointer.y) * self.camera.units_per_point(rect.height()),
                         ));
-                        next.position[2] = (next.position[2] + delta).clamp(-1e6, 1e6);
+                        let position = DVec3::from_array(next.position)
+                            + self.active_workplane().normal() * delta;
+                        next.position = position
+                            .clamp(DVec3::splat(-1e6), DVec3::splat(1e6))
+                            .to_array();
                     }
                     Handle::Height => {
                         let delta = snap(f64::from(
                             (drag.start.y - pointer.y) * self.camera.units_per_point(rect.height()),
                         ));
+                        let height = dimensions.z;
                         let target =
                             (height + delta).clamp(0.1_f64.min(height), 10_000_f64.max(height));
-                        if let Err(error) = next.resize_height(bottom_z, height, target) {
+                        if let Err(error) = next.resize_height(bounds_min.z, height, target) {
                             self.fail(error);
                             return;
                         }
@@ -1438,12 +1522,42 @@ impl Editor {
             let hovering = ui.input(|input| input.pointer.hover_pos());
             for (control, p) in handles {
                 match control {
-                    Handle::Footprint => {
-                        painter.rect_filled(
-                            egui::Rect::from_center_size(p, egui::vec2(8., 8.)),
-                            1.,
-                            ACCENT,
+                    Handle::Corner(high) => {
+                        let active = matches!(self.drag.as_ref().map(|drag| &drag.gesture),
+                            Some(Gesture::Handle { control: Handle::Corner(current), .. }) if *current == high);
+                        let hovered =
+                            hovering.is_some_and(|pointer| pointer.distance(p) <= control.radius());
+                        let color = if active || hovered {
+                            ACCENT
+                        } else {
+                            Color32::WHITE
+                        };
+                        let square = egui::Rect::from_center_size(p, egui::vec2(10., 10.));
+                        painter.rect(
+                            square,
+                            2.,
+                            color,
+                            egui::Stroke::new(1.5_f32, BACKGROUND),
+                            egui::StrokeKind::Inside,
                         );
+                    }
+                    Handle::Edge { .. } => {
+                        let active = matches!(self.drag.as_ref().map(|drag| &drag.gesture),
+                            Some(Gesture::Handle { control: current, .. }) if *current == control);
+                        let hovered =
+                            hovering.is_some_and(|pointer| pointer.distance(p) <= control.radius());
+                        let color = if active || hovered { ACCENT } else { RULER };
+                        let extent = 6.;
+                        painter.add(egui::Shape::convex_polygon(
+                            vec![
+                                p + egui::vec2(0., -extent),
+                                p + egui::vec2(extent, 0.),
+                                p + egui::vec2(0., extent),
+                                p + egui::vec2(-extent, 0.),
+                            ],
+                            color,
+                            egui::Stroke::new(1.5_f32, BACKGROUND),
+                        ));
                     }
                     Handle::Height => {
                         let active = matches!(
@@ -1512,10 +1626,7 @@ impl Editor {
                             measurement_label(
                                 &painter,
                                 p + egui::vec2(61., 0.),
-                                &format!(
-                                    "Lift {:.2} mm",
-                                    mesh.bottom_z - self.workplane_origin().z
-                                ),
+                                &format!("Lift {:.2} mm", mesh.clearance(self.active_workplane())),
                             );
                         }
                     }
@@ -1658,51 +1769,188 @@ mod tests {
     use super::*;
 
     #[test]
-    fn corner_resize_updates_only_footprint_and_can_be_undone() {
-        let ctx = egui::Context::default();
+    fn edge_handles_resize_one_axis_on_a_thirty_degree_face() {
         let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(850., 600.));
-        let mut editor = Editor::new(&ctx, None);
-        editor.add(Object::new(
-            Shape::Box {
-                size: [23., 24., 25.],
-            },
-            [3., 4., 5.],
-        ));
-        let initial = editor.scene.clone();
-        let mesh = &editor.meshes[0];
-        let corner = Vec3::new(mesh.max.x, mesh.min.y, mesh.min.z);
-        let matrix = editor.camera.matrix(rect);
-        let start = viewport::project(matrix, rect, corner).unwrap();
-        let end = viewport::project(matrix, rect, corner + Vec3::new(3., -2., 0.)).unwrap();
-
-        let mut frame = |events| {
-            let _ = ctx.run(
-                egui::RawInput {
-                    screen_rect: Some(rect),
-                    events,
-                    ..Default::default()
+        let orientation = DQuat::from_rotation_y(30_f64.to_radians());
+        let normal = orientation * DVec3::Z;
+        for (axis, high) in [0, 1]
+            .into_iter()
+            .flat_map(|axis| [(axis, false), (axis, true)])
+        {
+            let ctx = egui::Context::default();
+            let mut editor = Editor::new(&ctx, None);
+            let mut support = Object::new(
+                Shape::Box {
+                    size: [80., 80., 10.],
                 },
-                |ctx| {
-                    egui::CentralPanel::default()
-                        .frame(egui::Frame::NONE)
-                        .show(ctx, |ui| editor.viewport(ui));
-                },
+                [0.; 3],
             );
-        };
-        let mouse = |pos, pressed| egui::Event::PointerButton {
-            pos,
-            button: PointerButton::Primary,
-            pressed,
-            modifiers: egui::Modifiers::NONE,
-        };
-        frame(vec![]);
-        frame(vec![egui::Event::PointerMoved(start), mouse(start, true)]);
-        frame(vec![egui::Event::PointerMoved(end)]);
-        frame(vec![mouse(end, false)]);
-        assert_eq!(editor.meshes[0].dimensions, DVec3::new(29., 28., 25.));
-        assert_eq!(editor.scene.objects[0].position, [3., 4., 5.]);
-        editor.undo(false);
-        assert_eq!(editor.scene, initial);
+            support.rotation[1] = 30.;
+            editor.add(support);
+            editor.toggle_workplane_picker();
+            editor.pick_workplane(((normal * 50.).as_vec3(), -normal.as_vec3()));
+            let plane = editor.active_workplane();
+            assert!(plane.normal().distance(normal) < 1e-8);
+            editor.add_primitive(Primitive::Box);
+            let initial = editor.scene.clone();
+            let footprint = editor.meshes[1].footprint(plane);
+            let matrix = editor.camera.matrix(rect);
+            let (_, handles) = editor.handles(matrix, rect).unwrap();
+            assert_eq!(
+                handles
+                    .iter()
+                    .filter(|(control, _)| matches!(control, Handle::Edge { .. }))
+                    .count(),
+                4
+            );
+            let edge = Handle::Edge { axis, high };
+            let (_, start) = handles
+                .iter()
+                .find(|(control, _)| *control == edge)
+                .unwrap();
+            let direction = edge.footprint_directions().unwrap();
+            let handle = footprint.point((DVec2::ONE + direction) / 2.);
+            let opposite = footprint.point((DVec2::ONE - direction) / 2.);
+            let offset = direction * 5. + (DVec2::ONE - direction.abs()) * 3.;
+            let end =
+                viewport::project(matrix, rect, (handle + plane.vector(offset)).as_vec3()).unwrap();
+
+            let mut frame = |events| {
+                let _ = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(rect),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default()
+                            .frame(egui::Frame::NONE)
+                            .show(ctx, |ui| editor.viewport(ui));
+                    },
+                );
+            };
+            let mouse = |pos, pressed| egui::Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            frame(vec![]);
+            frame(vec![egui::Event::PointerMoved(*start), mouse(*start, true)]);
+            frame(vec![egui::Event::PointerMoved(end)]);
+            frame(vec![mouse(end, false)]);
+            let mesh = &editor.meshes[1];
+            let after = mesh.footprint(plane);
+            assert!(after.span.distance(footprint.span + direction.abs() * 5.) < 1e-8);
+            assert!(
+                after
+                    .point((DVec2::ONE - direction) / 2.)
+                    .distance(opposite)
+                    < 1e-8
+            );
+            assert!(mesh.clearance(plane).abs() < 1e-8);
+            let top = mesh
+                .facets
+                .iter()
+                .flatten()
+                .map(|&v| plane.signed_distance(v))
+                .reduce(f64::max)
+                .unwrap();
+            assert!((top - 20.).abs() < 1e-8);
+            editor.undo(false);
+            assert_eq!(editor.scene, initial);
+        }
+    }
+
+    #[test]
+    fn all_four_corners_resize_with_fixed_opposite_corner_or_center() {
+        let cases = FOOTPRINT_CORNERS
+            .into_iter()
+            .flat_map(|high| [(high, false), (high, true)]);
+        for (high, centered) in cases {
+            let modifiers = if centered {
+                egui::Modifiers::SHIFT
+            } else {
+                egui::Modifiers::NONE
+            };
+            let ctx = egui::Context::default();
+            let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(850., 600.));
+            let mut editor = Editor::new(&ctx, None);
+            editor.add(Object::new(
+                Shape::Box {
+                    size: [23., 24., 25.],
+                },
+                [3., 4., 5.],
+            ));
+            let initial = editor.scene.clone();
+            let mesh = &editor.meshes[0];
+            let matrix = editor.camera.matrix(rect);
+            let (_, handles) = editor.handles(matrix, rect).unwrap();
+            assert_eq!(
+                handles
+                    .iter()
+                    .filter(|(control, _)| matches!(control, Handle::Corner(_)))
+                    .count(),
+                4
+            );
+            let (_, start) = handles
+                .iter()
+                .find(|(control, _)| *control == Handle::Corner(high))
+                .unwrap();
+            let corner = Vec3::new(
+                if high[0] { mesh.max.x } else { mesh.min.x },
+                if high[1] { mesh.max.y } else { mesh.min.y },
+                mesh.min.z,
+            );
+            let direction = Vec3::new(
+                if high[0] { 1. } else { -1. },
+                if high[1] { 1. } else { -1. },
+                0.,
+            );
+            let offset = direction
+                * if centered {
+                    Vec3::new(2.875, 3., 0.)
+                } else {
+                    Vec3::new(3., 2., 0.)
+                };
+            let end = viewport::project(matrix, rect, corner + offset).unwrap();
+
+            let mut frame = |events| {
+                let _ = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(rect),
+                        events,
+                        modifiers,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default()
+                            .frame(egui::Frame::NONE)
+                            .show(ctx, |ui| editor.viewport(ui));
+                    },
+                );
+            };
+            let mouse = |pos, pressed| egui::Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers,
+            };
+            frame(vec![]);
+            frame(vec![egui::Event::PointerMoved(*start), mouse(*start, true)]);
+            frame(vec![egui::Event::PointerMoved(end)]);
+            frame(vec![mouse(end, false)]);
+            let (expected_size, expected_translation) = if centered {
+                (DVec3::new(28.75, 30., 25.), DVec3::ZERO)
+            } else {
+                (DVec3::new(26., 26., 25.), offset.as_dvec3() / 2.)
+            };
+            assert!(editor.meshes[0].dimensions.distance(expected_size) < 1e-8);
+            let position = DVec3::from_array(editor.scene.objects[0].position);
+            assert!(position.distance(DVec3::new(3., 4., 5.) + expected_translation) < 1e-8);
+            editor.undo(false);
+            assert_eq!(editor.scene, initial);
+        }
     }
 
     #[test]
@@ -1786,7 +2034,10 @@ mod tests {
         let saved = editor.scene.clone();
         let history = editor.undo.len();
         let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(850., 600.));
-        editor.set_workplane(Some(DVec3::new(0.25, 0.25, 10.1)));
+        editor.set_workplane(Some(Workplane::from_face(
+            DVec3::new(0.25, 0.25, 10.1),
+            DVec3::Z,
+        )));
         let matrix = editor.camera.matrix(rect);
         let corner = *editor.meshes[0]
             .facets
@@ -1798,7 +2049,10 @@ mod tests {
             viewport::project(matrix, rect, corner.as_vec3()).unwrap() + egui::vec2(2., -2.);
         editor.toggle_ruler_picker();
         editor.pick_ruler(matrix, rect, pointer);
-        assert_eq!(editor.ruler, Some(corner.truncate()));
+        assert_eq!(
+            editor.ruler,
+            Some(editor.active_workplane().coordinates(corner))
+        );
         assert!(!editor.picking_ruler);
         assert_eq!(editor.scene, saved);
         assert_eq!(editor.undo.len(), history);
@@ -1809,6 +2063,78 @@ mod tests {
         editor.toggle_ruler_picker();
         editor.pick_ruler(matrix, rect, pointer);
         assert_eq!(editor.ruler, Some(DVec2::ONE));
+    }
+
+    #[test]
+    fn places_and_drops_on_vertical_angled_and_underside_faces() {
+        let cases = [
+            (0., DVec3::new(0., -15., 5.), DVec3::NEG_Y),
+            (35., DVec3::new(0., 0., 10.), DVec3::Z),
+            (0., DVec3::ZERO, DVec3::NEG_Z),
+        ];
+        let ctx = egui::Context::default();
+        for (pitch, point, normal) in cases {
+            let mut editor = Editor::new(&ctx, None);
+            let mut support = Object::new(
+                Shape::Box {
+                    size: [40., 30., 10.],
+                },
+                [4., -2., 3.],
+            );
+            support.rotation[0] = pitch;
+            let orientation = DQuat::from_rotation_x(pitch.to_radians());
+            let point = orientation * point + DVec3::from_array(support.position);
+            let normal = orientation * normal;
+            editor.add(support);
+
+            editor.toggle_workplane_picker();
+            editor.pick_workplane(((point + 40. * normal).as_vec3(), -normal.as_vec3()));
+            let plane = editor.active_workplane();
+            assert!(plane.origin.distance(point) < 1e-5);
+            assert!(plane.normal().distance(normal) < 1e-8);
+
+            let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(850., 600.));
+            let matrix = editor.camera.matrix(rect);
+            let vertex = *editor.meshes[0]
+                .facets
+                .iter()
+                .flatten()
+                .find(|&&point| plane.signed_distance(point).abs() < 1e-8)
+                .unwrap();
+            let pointer = viewport::project(matrix, rect, vertex.as_vec3()).unwrap();
+            editor.toggle_ruler_picker();
+            editor.pick_ruler(matrix, rect, pointer);
+            assert!(editor.ruler.unwrap().distance(plane.coordinates(vertex)) < 1e-8);
+
+            let coordinates = DVec2::new(2., 3.);
+            editor.place_primitive(Primitive::Cylinder, coordinates);
+            let placed = editor.scene.objects[1].clone();
+            assert!(DVec3::from_array(placed.position).distance(plane.point(coordinates)) < 1e-8);
+            assert!(editor.meshes[1].clearance(plane).abs() < 1e-8);
+            let top = editor.meshes[1]
+                .facets
+                .iter()
+                .flatten()
+                .map(|&v| plane.signed_distance(v))
+                .reduce(f64::max)
+                .unwrap();
+            assert!((top - 20.).abs() < 1e-8);
+            editor.change(|app| {
+                app.scene.objects[1].position =
+                    (DVec3::from_array(placed.position) + 12. * normal).to_array()
+            });
+            editor.drop_to_plane();
+            assert!(
+                DVec3::from_array(editor.scene.objects[1].position)
+                    .distance(DVec3::from_array(placed.position))
+                    < 1e-8
+            );
+            assert_eq!(editor.scene.objects[1].rotation, placed.rotation);
+            let scene = editor.scene.clone();
+            editor.set_workplane(None);
+            assert_eq!(editor.scene, scene);
+            assert!(editor.ruler.is_none());
+        }
     }
 
     #[test]
@@ -1826,12 +2152,15 @@ mod tests {
         let undo_count = editor.undo.len();
 
         editor.toggle_workplane_picker();
-        editor.pick_workplane((Vec3::new(4., -50., 5.), Vec3::Y));
-        assert!(editor.picking_workplane);
-        assert!(editor.workplane.is_none());
         editor.pick_workplane((Vec3::new(4., -2., 30.), -Vec3::Z));
         assert!(!editor.picking_workplane);
-        assert_eq!(editor.workplane_origin(), DVec3::new(4., -2., height));
+        assert!(
+            editor
+                .active_workplane()
+                .origin
+                .distance(DVec3::new(4., -2., height))
+                < 1e-8
+        );
         assert_eq!(editor.scene, initial_scene);
         assert_eq!(editor.undo.len(), undo_count);
 
