@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{cell::Cell, sync::Arc};
 
 use bytemuck::{Pod, Zeroable};
 use eframe::{
@@ -15,62 +15,112 @@ use crate::model::Footprint;
 pub struct Vertex {
     position: [f32; 3],
     color: [f32; 4],
+    object: u32,
 }
 
 impl Vertex {
-    fn new(position: Vec3, color: [f32; 4]) -> Self {
+    fn new(position: Vec3, color: [f32; 4], object: u32) -> Self {
         Self {
             position: position.to_array(),
             color,
+            object,
         }
     }
+}
+
+#[derive(Clone, Copy)]
+struct PlaneBounds {
+    basis: DMat3,
+    min: DVec3,
+    max: DVec3,
 }
 
 pub struct DisplayMesh {
     pub index: usize,
     pub facets: Vec<[DVec3; 3]>,
-    pub bounds_min: DVec3,
+    bounds_min: DVec3,
     pub dimensions: DVec3,
-    pub min: Vec3,
-    pub max: Vec3,
+    evaluated_at: DVec3,
+    pub position: DVec3,
+    plane_bounds: Cell<Option<PlaneBounds>>,
 }
 
 impl DisplayMesh {
+    pub fn new(
+        index: usize,
+        facets: Vec<[DVec3; 3]>,
+        min: DVec3,
+        max: DVec3,
+        position: DVec3,
+    ) -> Self {
+        Self {
+            index,
+            facets,
+            bounds_min: min,
+            dimensions: max - min,
+            evaluated_at: position,
+            position,
+            plane_bounds: Cell::new(None),
+        }
+    }
+
+    pub fn translation(&self) -> DVec3 {
+        self.position - self.evaluated_at
+    }
+
+    pub fn bounds_min(&self) -> DVec3 {
+        self.bounds_min + self.translation()
+    }
+
+    pub fn min(&self) -> Vec3 {
+        self.bounds_min().as_vec3()
+    }
+
+    pub fn max(&self) -> Vec3 {
+        (self.bounds_min() + self.dimensions).as_vec3()
+    }
+
     pub fn footprint(&self, plane: Workplane) -> Footprint {
         if plane.basis == DMat3::IDENTITY {
             return Footprint {
-                min: self.bounds_min,
+                min: self.bounds_min(),
                 span: self.dimensions.truncate(),
                 height: self.dimensions.z,
                 basis: plane.basis,
             };
         }
-        let to_local = plane.basis.transpose();
-        let mut min = DVec3::splat(f64::INFINITY);
-        let mut max = DVec3::splat(f64::NEG_INFINITY);
-        for &vertex in self.facets.iter().flatten() {
-            let point = to_local * (vertex - plane.origin);
-            min = min.min(point);
-            max = max.max(point);
-        }
+        let bounds = self
+            .plane_bounds
+            .get()
+            .filter(|bounds| bounds.basis == plane.basis)
+            .unwrap_or_else(|| {
+                let to_local = plane.basis.transpose();
+                let mut min = DVec3::splat(f64::INFINITY);
+                let mut max = DVec3::splat(f64::NEG_INFINITY);
+                for &vertex in self.facets.iter().flatten() {
+                    let point = to_local * (vertex - self.bounds_min);
+                    min = min.min(point);
+                    max = max.max(point);
+                }
+                let bounds = PlaneBounds {
+                    basis: plane.basis,
+                    min,
+                    max,
+                };
+                self.plane_bounds.set(Some(bounds));
+                bounds
+            });
+        let dimensions = bounds.max - bounds.min;
         Footprint {
-            min: plane.origin + plane.basis * min,
-            span: (max - min).truncate(),
-            height: max.z - min.z,
+            min: self.bounds_min() + plane.basis * bounds.min,
+            span: dimensions.truncate(),
+            height: dimensions.z,
             basis: plane.basis,
         }
     }
 
     pub fn clearance(&self, plane: Workplane) -> f64 {
-        if plane.normal() == DVec3::Z {
-            return self.bounds_min.z - plane.origin.z;
-        }
-        self.facets
-            .iter()
-            .flatten()
-            .map(|&vertex| plane.signed_distance(vertex))
-            .reduce(f64::min)
-            .expect("display mesh has facets")
+        plane.signed_distance(self.footprint(plane).min)
     }
 }
 
@@ -139,27 +189,35 @@ impl Workplane {
 
 pub type Meshes = Vec<DisplayMesh>;
 
-pub fn vertices(meshes: &Meshes, color: impl Fn(usize) -> [f32; 4]) -> Arc<Vec<Vertex>> {
+#[derive(Default)]
+pub struct RenderGeometry {
+    vertices: Vec<Vertex>,
+    solid_count: u32,
+}
+
+pub fn vertices(meshes: &Meshes, color: impl Fn(usize) -> [f32; 4]) -> Arc<RenderGeometry> {
     let light = Vec3::new(-0.45, -0.5, 1.).normalize();
-    Arc::new(
-        meshes
-            .iter()
-            .flat_map(|mesh| {
-                let base = color(mesh.index);
-                mesh.facets.iter().flat_map(move |triangle| {
-                    let [a, b, c] = triangle.map(|vertex| vertex.as_vec3());
-                    let normal = (b - a).cross(c - a).normalize_or_zero();
-                    let shade = 0.62 + 0.38 * normal.dot(light).max(0.);
-                    let color = [base[0] * shade, base[1] * shade, base[2] * shade, base[3]];
-                    [
-                        Vertex::new(a, color),
-                        Vertex::new(b, color),
-                        Vertex::new(c, color),
-                    ]
-                })
-            })
-            .collect(),
-    )
+    let mut geometry = RenderGeometry::default();
+    for translucent in [false, true] {
+        for mesh in meshes {
+            let base = color(mesh.index);
+            if (base[3] < 1.) != translucent {
+                continue;
+            }
+            for &[a, b, c] in &mesh.facets {
+                let normal = (b - a).cross(c - a).normalize_or_zero().as_vec3();
+                let shade = 0.62 + 0.38 * normal.dot(light).max(0.);
+                let color = [base[0] * shade, base[1] * shade, base[2] * shade, base[3]];
+                geometry.vertices.extend(
+                    [a, b, c].map(|point| Vertex::new(point.as_vec3(), color, mesh.index as u32)),
+                );
+            }
+        }
+        if !translucent {
+            geometry.solid_count = geometry.vertices.len() as u32;
+        }
+    }
+    Arc::new(geometry)
 }
 
 pub struct Camera {
@@ -220,7 +278,7 @@ impl Camera {
     pub fn fit(&mut self, meshes: &Meshes, rect: egui::Rect) {
         let bounds = meshes
             .iter()
-            .map(|mesh| (mesh.min, mesh.max))
+            .map(|mesh| (mesh.min(), mesh.max()))
             .reduce(|(lo, hi), (min, max)| (lo.min(min), hi.max(max)));
         if let Some((min, max)) = bounds {
             self.target = (min + max) / 2.;
@@ -267,14 +325,18 @@ pub fn snap_vertex_on_plane(
 ) -> Option<DVec3> {
     let mut distance = 10_f32.powi(2);
     let mut snapped = None;
-    for &vertex in meshes.iter().flat_map(|mesh| mesh.facets.iter().flatten()) {
-        if plane.signed_distance(vertex).abs() <= 1e-8
-            && let Some(projected) = project(matrix, rect, vertex.as_vec3())
-        {
-            let distance_sq = (pointer - projected).length_sq();
-            if distance_sq < distance {
-                distance = distance_sq;
-                snapped = Some(vertex);
+    for mesh in meshes {
+        let translation = mesh.translation();
+        for &vertex in mesh.facets.iter().flatten() {
+            let vertex = vertex + translation;
+            if plane.signed_distance(vertex).abs() <= 1e-8
+                && let Some(projected) = project(matrix, rect, vertex.as_vec3())
+            {
+                let distance_sq = (pointer - projected).length_sq();
+                if distance_sq < distance {
+                    distance = distance_sq;
+                    snapped = Some(vertex);
+                }
             }
         }
     }
@@ -296,6 +358,8 @@ pub fn pick_surface(meshes: &Meshes, (origin, direction): (Vec3, Vec3)) -> Optio
     let mut nearest = f64::INFINITY;
     let mut hit = None;
     for mesh in meshes {
+        let translation = mesh.translation();
+        let origin = origin - translation;
         for &[a, b, c] in &mesh.facets {
             let edge = b - a;
             let other = c - a;
@@ -311,7 +375,7 @@ pub fn pick_surface(meshes: &Meshes, (origin, direction): (Vec3, Vec3)) -> Optio
             let t = other.dot(q) / determinant;
             if u >= 0. && v >= 0. && u + v <= 1. && t >= 0. && t < nearest {
                 nearest = t;
-                let point = a + edge * u + other * v;
+                let point = a + edge * u + other * v + translation;
                 let normal = edge.cross(other).normalize();
                 hit = Some(SurfaceHit {
                     index: mesh.index,
@@ -326,18 +390,55 @@ pub fn pick_surface(meshes: &Meshes, (origin, direction): (Vec3, Vec3)) -> Optio
 pub struct Viewport {
     pub matrix: Mat4,
     pub workplane: Option<Workplane>,
-    pub vertices: Arc<Vec<Vertex>>,
+    pub geometry: Arc<RenderGeometry>,
+    pub translations: Arc<Vec<[f32; 4]>>,
 }
 
 struct Gpu {
     grid: wgpu::Buffer,
     workplane: Option<Workplane>,
     grid_count: u32,
-    mesh: Option<(Arc<Vec<Vertex>>, wgpu::Buffer)>,
+    mesh: Option<(Arc<RenderGeometry>, wgpu::Buffer)>,
     faces: wgpu::RenderPipeline,
+    hole_back: wgpu::RenderPipeline,
+    hole_front: wgpu::RenderPipeline,
     lines: wgpu::RenderPipeline,
     camera: wgpu::Buffer,
+    translations: wgpu::Buffer,
+    previous_translations: Option<Arc<Vec<[f32; 4]>>>,
+    layout: wgpu::BindGroupLayout,
     bind: wgpu::BindGroup,
+}
+
+fn translation_buffer(device: &wgpu::Device, entries: usize) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("Workplane object translations"),
+        size: (entries.max(1).next_power_of_two() * size_of::<[f32; 4]>()) as u64,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
+
+fn bind_viewport(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    camera: &wgpu::Buffer,
+    translations: &wgpu::Buffer,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: camera.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: translations.as_entire_binding(),
+            },
+        ],
+    })
 }
 
 pub fn initialize(state: &egui_wgpu::RenderState) {
@@ -349,33 +450,31 @@ pub fn initialize(state: &egui_wgpu::RenderState) {
         usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
+    let translations = translation_buffer(device, 1);
+    let entry = |binding, ty| wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::VERTEX,
+        ty: wgpu::BindingType::Buffer {
+            ty,
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
+    };
     let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: None,
-        entries: &[wgpu::BindGroupLayoutEntry {
-            binding: 0,
-            visibility: wgpu::ShaderStages::VERTEX,
-            ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Uniform,
-                has_dynamic_offset: false,
-                min_binding_size: None,
-            },
-            count: None,
-        }],
+        entries: &[
+            entry(0, wgpu::BufferBindingType::Uniform),
+            entry(1, wgpu::BufferBindingType::Storage { read_only: true }),
+        ],
     });
-    let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: None,
-        layout: &layout,
-        entries: &[wgpu::BindGroupEntry {
-            binding: 0,
-            resource: camera.as_entire_binding(),
-        }],
-    });
+    let bind = bind_viewport(device, &layout, &camera, &translations);
     let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: None,
         bind_group_layouts: &[&layout],
         push_constant_ranges: &[],
     });
-    let pipeline = |topology| {
+    let pipeline = |topology, cull_mode, transparent: bool| {
         device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("Workplane viewport"),
             layout: Some(&pipeline_layout),
@@ -386,22 +485,27 @@ pub fn initialize(state: &egui_wgpu::RenderState) {
                 buffers: &[wgpu::VertexBufferLayout {
                     array_stride: std::mem::size_of::<Vertex>() as u64,
                     step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x4],
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x4, 2 => Uint32],
                 }],
             },
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
                 entry_point: Some("fs_main"),
                 compilation_options: Default::default(),
-                targets: &[Some(state.target_format.into())],
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: state.target_format,
+                    blend: transparent.then_some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
             }),
             primitive: wgpu::PrimitiveState {
                 topology,
+                cull_mode,
                 ..Default::default()
             },
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: wgpu::TextureFormat::Depth32Float,
-                depth_write_enabled: true,
+                depth_write_enabled: !transparent,
                 depth_compare: wgpu::CompareFunction::LessEqual,
                 stencil: Default::default(),
                 bias: Default::default(),
@@ -418,9 +522,22 @@ pub fn initialize(state: &egui_wgpu::RenderState) {
         workplane: None,
         grid_count,
         mesh: None,
-        faces: pipeline(wgpu::PrimitiveTopology::TriangleList),
-        lines: pipeline(wgpu::PrimitiveTopology::LineList),
+        faces: pipeline(wgpu::PrimitiveTopology::TriangleList, None, false),
+        hole_back: pipeline(
+            wgpu::PrimitiveTopology::TriangleList,
+            Some(wgpu::Face::Front),
+            true,
+        ),
+        hole_front: pipeline(
+            wgpu::PrimitiveTopology::TriangleList,
+            Some(wgpu::Face::Back),
+            true,
+        ),
+        lines: pipeline(wgpu::PrimitiveTopology::LineList, None, false),
         camera,
+        translations,
+        previous_translations: None,
+        layout,
         bind,
     });
 }
@@ -451,6 +568,7 @@ fn grid_vertices(workplane: Option<Workplane>) -> Vec<Vertex> {
             grid.push(Vertex::new(
                 (plane.origin + plane.basis * DVec3::from_array(point)).as_vec3(),
                 color,
+                u32::MAX,
             ));
         }
     }
@@ -485,14 +603,32 @@ impl egui_wgpu::CallbackTrait for Viewport {
             gpu.grid = buffer(device, &grid);
             gpu.workplane = self.workplane;
         }
-        if self.vertices.is_empty() {
+        if self.geometry.vertices.is_empty() {
             gpu.mesh = None;
         } else if gpu
             .mesh
             .as_ref()
-            .is_none_or(|(last, _)| !Arc::ptr_eq(last, &self.vertices))
+            .is_none_or(|(last, _)| !Arc::ptr_eq(last, &self.geometry))
         {
-            gpu.mesh = Some((Arc::clone(&self.vertices), buffer(device, &self.vertices)));
+            gpu.mesh = Some((
+                Arc::clone(&self.geometry),
+                buffer(device, &self.geometry.vertices),
+            ));
+        }
+        if gpu
+            .previous_translations
+            .as_ref()
+            .is_none_or(|last| !Arc::ptr_eq(last, &self.translations))
+        {
+            let data = bytemuck::cast_slice(&self.translations);
+            if data.len() as u64 > gpu.translations.size() {
+                gpu.translations = translation_buffer(device, self.translations.len());
+                gpu.bind = bind_viewport(device, &gpu.layout, &gpu.camera, &gpu.translations);
+            }
+            if !data.is_empty() {
+                queue.write_buffer(&gpu.translations, 0, data);
+            }
+            gpu.previous_translations = Some(Arc::clone(&self.translations));
         }
         Vec::new()
     }
@@ -508,10 +644,21 @@ impl egui_wgpu::CallbackTrait for Viewport {
         pass.set_bind_group(0, &gpu.bind, &[]);
         pass.set_vertex_buffer(0, gpu.grid.slice(..));
         pass.draw(0..gpu.grid_count, 0..1);
-        if let Some((vertices, buffer)) = &gpu.mesh {
-            pass.set_pipeline(&gpu.faces);
+        if let Some((geometry, buffer)) = &gpu.mesh {
             pass.set_vertex_buffer(0, buffer.slice(..));
-            pass.draw(0..vertices.len() as u32, 0..1);
+            let solid_end = geometry.solid_count;
+            let end = geometry.vertices.len() as u32;
+            if solid_end > 0 {
+                pass.set_pipeline(&gpu.faces);
+                pass.draw(0..solid_end, 0..1);
+            }
+            if solid_end < end {
+                // Both sides remain visible, while the opaque depth buffer still hides occluded cutters.
+                for pipeline in [&gpu.hole_back, &gpu.hole_front] {
+                    pass.set_pipeline(pipeline);
+                    pass.draw(solid_end..end, 0..1);
+                }
+            }
         }
     }
 }
