@@ -1,4 +1,9 @@
-use std::{collections::BTreeSet, path::PathBuf, sync::Arc};
+use std::{
+    collections::BTreeSet,
+    path::PathBuf,
+    sync::{Arc, mpsc},
+    time::{Duration, Instant},
+};
 
 use eframe::{
     egui::{self, Color32, Key, PointerButton, RichText},
@@ -8,8 +13,14 @@ use glam::{DMat3, DQuat, DVec2, DVec3, Vec3};
 use rfd::{FileDialog, MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
 
 use crate::{
+    dense_mesh::DENSE_TRIANGLES,
+    dice::{Die, Kind as DieKind},
+    dice_dialog::{self, DiceDialog},
+    font_library::FontLibrary,
+    lettering::{Text, TextFont},
     model::{self, AlignAxis, AlignPoint, Footprint, Object, Scene, Shape},
-    viewport::{self, Camera, DisplayMesh, Meshes, RenderGeometry, Workplane},
+    svg,
+    viewport::{self, Camera, DisplayMesh, GpuTransform, Meshes, RenderGeometry, Workplane},
 };
 
 const BACKGROUND: Color32 = Color32::from_rgb(25, 34, 41);
@@ -23,14 +34,25 @@ fn editing_text(ctx: &egui::Context) -> bool {
         .is_some_and(|id| egui::TextEdit::load_state(ctx, id).is_some())
 }
 
+fn command_shortcut(ctx: &egui::Context, key: Key, shift: bool) -> String {
+    let modifiers = if shift {
+        egui::Modifiers::COMMAND.plus(egui::Modifiers::SHIFT)
+    } else {
+        egui::Modifiers::COMMAND
+    };
+    ctx.format_shortcut(&egui::KeyboardShortcut::new(modifiers, key))
+}
+
 #[derive(Clone, Copy)]
 enum Primitive {
     Box,
     Cylinder,
     Dice(&'static str, &'static [u8]),
+    EditableDie(DieKind),
+    Text,
 }
 
-const PALETTE: [(Primitive, &[u8]); 8] = [
+const PALETTE: [(Primitive, &[u8]); 9 + DieKind::ALL.len()] = [
     (Primitive::Box, include_bytes!("../assets/shapes/box.png")),
     (
         Primitive::Cylinder,
@@ -60,6 +82,63 @@ const PALETTE: [(Primitive, &[u8]); 8] = [
         Primitive::Dice("D20", include_bytes!("../assets/shapes/d20.stl")),
         include_bytes!("../assets/shapes/d20.png"),
     ),
+    (Primitive::Text, include_bytes!("../assets/shapes/text.png")),
+    (
+        Primitive::EditableDie(DieKind::D2),
+        include_bytes!("../assets/shapes/d2.png"),
+    ),
+    (
+        Primitive::EditableDie(DieKind::D3),
+        include_bytes!("../assets/shapes/d3.png"),
+    ),
+    (
+        Primitive::EditableDie(DieKind::D4),
+        include_bytes!("../assets/shapes/d4-editable.png"),
+    ),
+    (
+        Primitive::EditableDie(DieKind::D4Crystal),
+        include_bytes!("../assets/shapes/d4c.png"),
+    ),
+    (
+        Primitive::EditableDie(DieKind::D4Infinity),
+        include_bytes!("../assets/shapes/d4i.png"),
+    ),
+    (
+        Primitive::EditableDie(DieKind::D4Pyramid),
+        include_bytes!("../assets/shapes/d4p.png"),
+    ),
+    (
+        Primitive::EditableDie(DieKind::D6),
+        include_bytes!("../assets/shapes/d6.png"),
+    ),
+    (
+        Primitive::EditableDie(DieKind::D8),
+        include_bytes!("../assets/shapes/d8.png"),
+    ),
+    (
+        Primitive::EditableDie(DieKind::D10),
+        include_bytes!("../assets/shapes/d10.png"),
+    ),
+    (
+        Primitive::EditableDie(DieKind::D00),
+        include_bytes!("../assets/shapes/d00.png"),
+    ),
+    (
+        Primitive::EditableDie(DieKind::D12),
+        include_bytes!("../assets/shapes/d12.png"),
+    ),
+    (
+        Primitive::EditableDie(DieKind::D12Rhombic),
+        include_bytes!("../assets/shapes/d12r.png"),
+    ),
+    (
+        Primitive::EditableDie(DieKind::D16),
+        include_bytes!("../assets/shapes/d16.png"),
+    ),
+    (
+        Primitive::EditableDie(DieKind::D20),
+        include_bytes!("../assets/shapes/d20.png"),
+    ),
 ];
 
 impl Primitive {
@@ -68,6 +147,8 @@ impl Primitive {
             Self::Box => "Box",
             Self::Cylinder => "Cylinder",
             Self::Dice(name, _) => name,
+            Self::EditableDie(kind) => kind.name(),
+            Self::Text => "Text",
         }
     }
 
@@ -84,6 +165,8 @@ impl Primitive {
                 return model::palette_mesh(name, data, position)
                     .expect("bundled shape must be a valid solid");
             }
+            Self::Text => Shape::Text(Text::default()),
+            Self::EditableDie(kind) => Shape::Die(Die::new(kind)),
         };
         Object::new(shape, position)
     }
@@ -155,6 +238,19 @@ struct DimensionEdit {
     error: Option<String>,
 }
 
+#[derive(Clone, Copy)]
+enum TextTarget {
+    Add(Option<DVec2>),
+    Edit(usize),
+}
+
+struct TextEdit {
+    target: TextTarget,
+    text: Text,
+    focus: bool,
+    error: Option<String>,
+}
+
 pub struct Editor {
     thumbnails: [egui::TextureHandle; PALETTE.len()],
     scene: Scene,
@@ -166,6 +262,9 @@ pub struct Editor {
     picking_workplane: bool,
     ruler: Option<DVec2>,
     picking_ruler: bool,
+    picking_die_face: bool,
+    dice_dialog: Option<DiceDialog>,
+    dice_preview: Option<DicePreview>,
     undo: Vec<Scene>,
     redo: Vec<Scene>,
     camera: Camera,
@@ -173,19 +272,64 @@ pub struct Editor {
     pan_drag: Option<PointerButton>,
     meshes: Meshes,
     geometry: Arc<RenderGeometry>,
-    translations: Arc<Vec<[f32; 4]>>,
+    transforms: Arc<Vec<GpuTransform>>,
     snap: f64,
     status: String,
     error: bool,
     drag: Option<Drag>,
     field_edit: Option<Scene>,
     dimension_edit: Option<DimensionEdit>,
+    svg_import: Option<SvgImport>,
+    stl_import: Option<mpsc::Receiver<anyhow::Result<LoadedStl>>>,
+    text_edit: Option<TextEdit>,
+    font_library: anyhow::Result<FontLibrary>,
+    managing_fonts: bool,
+    font_error: Option<String>,
     allow_close: bool,
     fit: bool,
 }
 
+struct DicePreview {
+    original: Meshes,
+    draft: Vec<(usize, Die)>,
+    changed: Instant,
+    submitted: bool,
+    job: Option<DicePreviewJob>,
+}
+
+struct DicePreviewJob {
+    draft: Vec<(usize, Die)>,
+    result: mpsc::Receiver<Result<Meshes, String>>,
+}
+
+struct SvgImport {
+    art: svg::Svg,
+    settings: svg::Settings,
+    error: Option<String>,
+}
+
+struct LoadedStl {
+    object: Object,
+    display: Option<DisplayMesh>,
+}
+
 impl Editor {
     pub fn new(ctx: &egui::Context, path: Option<PathBuf>) -> Self {
+        let mut fonts = egui::FontDefinitions::default();
+        let serif = TextFont::LibreBaskerville.name();
+        fonts.font_data.insert(
+            serif.into(),
+            Arc::new(egui::FontData::from_static(TextFont::LIBRE_BASKERVILLE)),
+        );
+        for (font, key) in TextFont::ALL
+            .into_iter()
+            .zip(["Hack", "Ubuntu-Light", serif])
+        {
+            fonts
+                .families
+                .insert(lettering_family(&font), vec![key.into()]);
+        }
+        ctx.set_fonts(fonts);
         let mut visuals = egui::Visuals::dark();
         visuals.panel_fill = Color32::from_rgb(31, 40, 47);
         visuals.selection.bg_fill = Color32::from_rgb(46, 83, 78);
@@ -216,6 +360,9 @@ impl Editor {
             picking_workplane: false,
             ruler: None,
             picking_ruler: false,
+            picking_die_face: false,
+            dice_dialog: None,
+            dice_preview: None,
             undo: Vec::new(),
             redo: Vec::new(),
             camera: Camera::default(),
@@ -223,13 +370,19 @@ impl Editor {
             pan_drag: None,
             meshes: Vec::new(),
             geometry: Arc::new(RenderGeometry::default()),
-            translations: Arc::new(Vec::new()),
+            transforms: Arc::new(Vec::new()),
             snap: 1.,
             status: "Ready".into(),
             error: false,
             drag: None,
             field_edit: None,
             dimension_edit: None,
+            svg_import: None,
+            stl_import: None,
+            text_edit: None,
+            font_library: FontLibrary::user(),
+            managing_fonts: false,
+            font_error: None,
             allow_close: false,
             fit: false,
         };
@@ -262,17 +415,29 @@ impl Editor {
     }
 
     fn rebuild(&mut self) {
-        self.meshes.clear();
+        let previous = std::mem::take(&mut self.meshes);
         for (index, object) in self.scene.objects.iter().enumerate() {
+            if let Shape::Mesh(source) = &object.shape
+                && source.faces.len() >= DENSE_TRIANGLES
+            {
+                let display = if let Some(display) = previous
+                    .iter()
+                    .find(|display| display.matches_dense(source))
+                {
+                    let mut display = display.clone();
+                    display.set_dense_pose(index, object);
+                    display
+                } else {
+                    DisplayMesh::from_dense(index, Arc::clone(source), object)
+                };
+                self.meshes.push(display);
+                continue;
+            }
             match object.solid() {
                 Ok(body) => {
-                    let bbox = body.bounding_box();
-                    let point = |p: manifold_rust::linalg::Vec3| DVec3::new(p.x, p.y, p.z);
                     self.meshes.push(DisplayMesh::new(
                         index,
-                        model::triangles(&body).collect(),
-                        point(bbox.min),
-                        point(bbox.max),
+                        &body,
                         DVec3::from_array(object.position),
                     ));
                 }
@@ -283,14 +448,27 @@ impl Editor {
             }
         }
         self.recolor();
-        self.update_translations();
+        self.update_transforms();
     }
 
-    fn update_translations(&mut self) {
-        let translations = Arc::make_mut(&mut self.translations);
-        translations.resize(self.scene.objects.len(), [0.; 4]);
+    fn refresh_pose(&mut self, index: usize) {
+        let object = &self.scene.objects[index];
+        if let Shape::Mesh(source) = &object.shape
+            && let Ok(mesh) = self.meshes.binary_search_by_key(&index, |mesh| mesh.index)
+            && self.meshes[mesh].matches_dense(source)
+        {
+            self.meshes[mesh].set_dense_pose(index, object);
+            self.update_transforms();
+        } else {
+            self.rebuild();
+        }
+    }
+
+    fn update_transforms(&mut self) {
+        let transforms = Arc::make_mut(&mut self.transforms);
+        transforms.resize_with(self.scene.objects.len(), GpuTransform::default);
         for mesh in &self.meshes {
-            translations[mesh.index] = mesh.translation().as_vec3().extend(0.).to_array();
+            transforms[mesh.index] = mesh.gpu_transform();
         }
     }
 
@@ -308,7 +486,7 @@ impl Editor {
             changed = true;
         }
         if changed {
-            self.update_translations();
+            self.update_transforms();
         }
     }
 
@@ -384,6 +562,7 @@ impl Editor {
     }
 
     fn toggle_workplane_picker(&mut self) {
+        self.picking_die_face = false;
         self.picking_workplane = !self.picking_workplane;
         if self.picking_workplane {
             self.pan_mode = false;
@@ -396,6 +575,7 @@ impl Editor {
     }
 
     fn toggle_ruler_picker(&mut self) {
+        self.picking_die_face = false;
         self.picking_ruler = !self.picking_ruler;
         if self.picking_ruler {
             self.pan_mode = false;
@@ -436,14 +616,20 @@ impl Editor {
     }
 
     fn place_primitive(&mut self, primitive: Primitive, coordinates: DVec2) {
+        if matches!(primitive, Primitive::Text) {
+            self.edit_text(TextTarget::Add(Some(coordinates)));
+            return;
+        }
+        self.place_on_workplane(primitive.object([0.; 3]), coordinates);
+    }
+
+    fn place_on_workplane(&mut self, mut object: Object, coordinates: DVec2) {
         let plane = self.active_workplane();
         let position = plane.point(coordinates);
         if position.is_finite() && position.abs().max_element() <= 1e6 {
-            let mut object = primitive.object(position.to_array());
+            object.position = position.to_array();
             if plane.basis != DMat3::IDENTITY {
-                let rotation = DQuat::from_mat3(&plane.basis);
-                let (z, y, x) = rotation.to_euler(glam::EulerRot::ZYX);
-                object.rotation = [x.to_degrees(), y.to_degrees(), z.to_degrees()];
+                object.set_orientation(DQuat::from_mat3(&plane.basis));
             }
             self.add(object);
         } else {
@@ -452,6 +638,10 @@ impl Editor {
     }
 
     fn add_primitive(&mut self, primitive: Primitive) {
+        if matches!(primitive, Primitive::Text) {
+            self.edit_text(TextTarget::Add(None));
+            return;
+        }
         if self.workplane.is_some() {
             self.place_primitive(primitive, DVec2::ZERO);
             return;
@@ -463,16 +653,20 @@ impl Editor {
                 .iter()
                 .map(|point| -f64::from(point[0]))
                 .fold(0., f64::max),
+            Shape::Die(die) => die.left_extent(),
             _ => 10.,
         };
-        object.position[0] = self
-            .meshes
+        object.position[0] = self.ground_x(left_extent);
+        self.add(object);
+        self.fit = true;
+    }
+
+    fn ground_x(&self, left_extent: f64) -> f64 {
+        self.meshes
             .iter()
             .map(|mesh| f64::from(mesh.max().x) + left_extent + 4.)
             .reduce(f64::max)
-            .unwrap_or(0.);
-        self.add(object);
-        self.fit = true;
+            .unwrap_or(0.)
     }
 
     fn group(&mut self) {
@@ -527,6 +721,7 @@ impl Editor {
 
     fn select(&mut self, index: Option<usize>, extend: bool) {
         self.dimension_edit = None;
+        self.picking_die_face = false;
         self.align_reference = None;
         if !extend {
             self.selection.clear();
@@ -614,6 +809,11 @@ impl Editor {
 
     fn reset(&mut self, scene: Scene, path: Option<PathBuf>) {
         self.dimension_edit = None;
+        self.text_edit = None;
+        self.dice_dialog = None;
+        self.dice_preview = None;
+        self.picking_die_face = false;
+        self.stl_import = None;
         self.scene = scene;
         self.saved = self.scene.clone();
         self.path = path;
@@ -688,18 +888,405 @@ impl Editor {
         }
     }
 
-    fn import(&mut self) {
+    fn import(&mut self, ctx: &egui::Context) {
+        if self.stl_import.is_some() {
+            return;
+        }
         if let Some(path) = FileDialog::new()
             .add_filter("STL mesh", &["stl"])
             .pick_file()
         {
-            match model::import(&path) {
-                Ok(object) => {
-                    self.add(object);
-                    self.fit = true;
+            let (send, receive) = mpsc::channel();
+            let ctx = ctx.clone();
+            self.set_status(format!(
+                "Importing {}…",
+                path.file_name().unwrap_or_default().to_string_lossy()
+            ));
+            let worker = std::thread::Builder::new()
+                .name("Workplane STL import".into())
+                .spawn(move || {
+                    let result = model::import(&path).map(|object| {
+                        let display = match &object.shape {
+                            Shape::Mesh(source) if source.faces.len() >= DENSE_TRIANGLES => {
+                                Some(DisplayMesh::from_dense(0, Arc::clone(source), &object))
+                            }
+                            _ => None,
+                        };
+                        LoadedStl { object, display }
+                    });
+                    let _ = send.send(result);
+                    ctx.request_repaint();
+                });
+            match worker {
+                Ok(_) => self.stl_import = Some(receive),
+                Err(error) => {
+                    self.fail(anyhow::Error::from(error).context("Could not start STL import"))
                 }
-                Err(error) => self.fail(error.context("Could not import STL")),
             }
+        }
+    }
+
+    fn finish_stl_import(&mut self) {
+        let Some(receive) = &self.stl_import else {
+            return;
+        };
+        let result = match receive.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Err(anyhow::anyhow!("The STL import worker stopped"))
+            }
+        };
+        self.stl_import = None;
+        match result {
+            Ok(loaded) => {
+                if let Some(display) = loaded.display {
+                    self.meshes.push(display);
+                }
+                self.add(loaded.object);
+                self.fit = true;
+            }
+            Err(error) => self.fail(error.context("Could not import STL")),
+        }
+    }
+
+    fn import_svg(&mut self) {
+        if let Some(path) = FileDialog::new()
+            .add_filter("SVG vector drawing", &["svg"])
+            .pick_file()
+        {
+            match svg::Svg::open(&path) {
+                Ok(art) => {
+                    self.svg_import = Some(SvgImport {
+                        art,
+                        settings: svg::Settings::default(),
+                        error: None,
+                    })
+                }
+                Err(error) => self.fail(error.context("Could not import SVG")),
+            }
+        }
+    }
+
+    fn edit_text(&mut self, target: TextTarget) {
+        let text = match target {
+            TextTarget::Add(_) => Text::default(),
+            TextTarget::Edit(index) => {
+                let Shape::Text(text) = &self.scene.objects[index].shape else {
+                    return;
+                };
+                text.clone()
+            }
+        };
+        self.text_edit = Some(TextEdit {
+            target,
+            text,
+            focus: true,
+            error: None,
+        });
+    }
+
+    fn show_text_edit(&mut self, ctx: &egui::Context) {
+        let Some(edit) = &mut self.text_edit else {
+            return;
+        };
+        let target = edit.target;
+        let fonts = self
+            .font_library
+            .as_ref()
+            .map_or(&[][..], |library| library.fonts());
+        let embedded = match target {
+            TextTarget::Edit(index) => match &self.scene.objects[index].shape {
+                Shape::Text(Text {
+                    font: TextFont::Custom(font),
+                    ..
+                }) if !fonts.contains(font) => Some(font),
+                _ => None,
+            },
+            TextTarget::Add(_) => None,
+        };
+        let preview = lettering_preview(ctx, &edit.text.font);
+        let mut applied = None;
+        let response = egui::Modal::new(egui::Id::new("text_edit")).show(ctx, |ui| {
+            let adding = matches!(target, TextTarget::Add(_));
+            ui.set_min_width(280.);
+            ui.heading(if adding { "Add text" } else { "Edit text" });
+            let input = ui.add(
+                egui::TextEdit::singleline(&mut edit.text.content)
+                    .char_limit(128)
+                    .desired_width(270.)
+                    .font(egui::FontId::new(16., preview))
+                    .hint_text("Numbers or a short label"),
+            );
+            if edit.focus {
+                input.request_focus();
+                if let Some(mut state) = egui::TextEdit::load_state(ctx, input.id) {
+                    use egui::text::{CCursor, CCursorRange};
+                    state.cursor.set_char_range(Some(CCursorRange::two(
+                        CCursor::new(0),
+                        CCursor::new(edit.text.content.chars().count()),
+                    )));
+                    state.store(ctx, input.id);
+                }
+                edit.focus = false;
+            }
+            egui::Grid::new("text_size").num_columns(2).show(ui, |ui| {
+                ui.label("Font");
+                let font = egui::ComboBox::from_id_salt("lettering_font")
+                    .selected_text(edit.text.font.name())
+                    .show_ui(ui, |ui| {
+                        for font in TextFont::ALL {
+                            let name = font.name().to_owned();
+                            ui.selectable_value(&mut edit.text.font, font, name);
+                        }
+                        for font in fonts {
+                            ui.selectable_value(
+                                &mut edit.text.font,
+                                TextFont::Custom(Arc::clone(font)),
+                                font.name(),
+                            );
+                        }
+                        if let Some(font) = embedded {
+                            ui.selectable_value(
+                                &mut edit.text.font,
+                                TextFont::Custom(Arc::clone(font)),
+                                font.name(),
+                            );
+                        }
+                    });
+                font.response.widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::WidgetType::ComboBox,
+                        true,
+                        edit.text.font.name(),
+                    )
+                });
+                ui.end_row();
+                ui.label("Letter height");
+                ui.add(
+                    egui::DragValue::new(&mut edit.text.size)
+                        .speed(0.1)
+                        .range(0.1..=1_000.)
+                        .suffix(" mm"),
+                );
+                ui.end_row();
+                ui.label("Extrusion depth");
+                ui.add(
+                    egui::DragValue::new(&mut edit.text.depth)
+                        .speed(0.05)
+                        .range(0.1..=10_000.)
+                        .suffix(" mm"),
+                );
+                ui.end_row();
+            });
+            if let Some(error) = &edit.error {
+                ui.colored_label(Color32::LIGHT_RED, error);
+            }
+            ui.horizontal(|ui| {
+                if ui.button("Cancel").clicked() {
+                    ui.close();
+                }
+                let enter = input.lost_focus() && ctx.input(|i| i.key_pressed(Key::Enter));
+                if ui.button(if adding { "Add" } else { "Apply" }).clicked() || enter {
+                    let shape = Shape::Text(edit.text.clone());
+                    let mut object = match target {
+                        TextTarget::Add(_) => Object::new(shape.clone(), [0.; 3]),
+                        TextTarget::Edit(index) => self.scene.objects[index].clone(),
+                    };
+                    object.shape = shape;
+                    match object.solid() {
+                        Ok(body) => applied = Some((object, -body.bounding_box().min.x)),
+                        Err(error) => edit.error = Some(format!("{error:#}")),
+                    }
+                }
+            });
+        });
+        if response.should_close() || applied.is_some() {
+            self.text_edit = None;
+        }
+        if let Some((mut object, left_extent)) = applied {
+            match target {
+                TextTarget::Edit(index) => {
+                    self.change(|editor| editor.scene.objects[index] = object)
+                }
+                TextTarget::Add(coordinates) => {
+                    if coordinates.is_some() || self.workplane.is_some() {
+                        self.place_on_workplane(object, coordinates.unwrap_or(DVec2::ZERO));
+                    } else {
+                        object.position[0] = self.ground_x(left_extent);
+                        self.add(object);
+                        self.fit = true;
+                    }
+                }
+            }
+        }
+    }
+
+    fn manage_fonts(&mut self, ctx: &egui::Context) {
+        if !self.managing_fonts {
+            return;
+        }
+        let mut add = false;
+        let mut remove = None;
+        let response = egui::Modal::new(egui::Id::new("manage_fonts")).show(ctx, |ui| {
+            ui.set_min_width(330.);
+            ui.heading("Manage fonts");
+            egui::ScrollArea::vertical()
+                .max_height(280.)
+                .show(ui, |ui| {
+                    for font in TextFont::ALL {
+                        ui.horizontal(|ui| {
+                            ui.label(font.name());
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.weak("Built in");
+                                },
+                            );
+                        });
+                    }
+                    if let Ok(library) = &self.font_library {
+                        for (index, font) in library.fonts().iter().enumerate() {
+                            ui.push_id(index, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if ui
+                                                .button("Remove")
+                                                .on_hover_text(format!(
+                                                    "Remove {} from the font picker",
+                                                    font.name()
+                                                ))
+                                                .clicked()
+                                            {
+                                                remove = Some(index);
+                                            }
+                                            ui.add(egui::Label::new(font.name()).truncate());
+                                        },
+                                    );
+                                });
+                            });
+                        }
+                    }
+                });
+            let error = self.font_error.as_deref().map(str::to_owned).or_else(|| {
+                self.font_library
+                    .as_ref()
+                    .err()
+                    .map(|error| format!("{error:#}"))
+            });
+            if let Some(error) = error {
+                ui.colored_label(Color32::LIGHT_RED, error);
+            }
+            ui.separator();
+            ui.horizontal(|ui| {
+                add = ui
+                    .add_enabled(self.font_library.is_ok(), egui::Button::new("Add font…"))
+                    .clicked();
+                if ui.button("Done").clicked() {
+                    ui.close();
+                }
+            });
+        });
+        if response.should_close() {
+            self.managing_fonts = false;
+        }
+        if let Ok(library) = &mut self.font_library {
+            let result = if add {
+                FileDialog::new()
+                    .add_filter("TrueType or OpenType font", &["ttf", "otf"])
+                    .pick_file()
+                    .map(|path| library.add(&path))
+            } else {
+                remove.map(|index| library.remove(index))
+            };
+            if let Some(result) = result {
+                self.font_error = result.err().map(|error| format!("{error:#}"));
+            }
+        }
+    }
+
+    fn show_svg_import(&mut self, ctx: &egui::Context) {
+        let Some(import) = &mut self.svg_import else {
+            return;
+        };
+        let mut object = None;
+        let response = egui::Modal::new(egui::Id::new("svg_import")).show(ctx, |ui| {
+            ui.set_min_width(315.);
+            ui.heading("Import SVG");
+            ui.label(&import.art.name);
+            ui.separator();
+            let settings = &mut import.settings;
+            egui::Grid::new("svg_import_settings")
+                .num_columns(2)
+                .show(ui, |ui| {
+                    ui.label("Center on");
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(&mut settings.center_on_art, true, "Art");
+                        ui.selectable_value(&mut settings.center_on_art, false, "Artboard");
+                    });
+                    ui.end_row();
+                    ui.label("Scale");
+                    ui.add(
+                        egui::DragValue::new(&mut settings.scale_percent)
+                            .speed(1.)
+                            .range(0.001..=100_000.)
+                            .suffix(" %"),
+                    );
+                    ui.end_row();
+                    let [width, depth] = import.art.dimensions(settings.scale_percent);
+                    ui.label("Artwork size");
+                    ui.label(format!("{width:.2} × {depth:.2} mm"));
+                    ui.end_row();
+                    ui.label("Height");
+                    ui.add(
+                        egui::DragValue::new(&mut settings.height)
+                            .speed(0.25)
+                            .range(0.1..=10_000.)
+                            .suffix(" mm"),
+                    );
+                    ui.end_row();
+                    ui.label("Fill mode");
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(&mut settings.fill, svg::Fill::Solid, "Solid");
+                        ui.selectable_value(&mut settings.fill, svg::Fill::InnerLine, "Inner Line");
+                        ui.selectable_value(&mut settings.fill, svg::Fill::OuterLine, "Outer Line");
+                    });
+                    ui.end_row();
+                    if settings.fill != svg::Fill::Solid {
+                        ui.label("Line width");
+                        ui.add(
+                            egui::DragValue::new(&mut settings.line_width)
+                                .speed(0.05)
+                                .range(0.01..=1000.)
+                                .suffix(" mm"),
+                        );
+                        ui.end_row();
+                    }
+                });
+            if let Some(error) = &import.error {
+                ui.colored_label(Color32::LIGHT_RED, error);
+            }
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui.button("Cancel").clicked() {
+                    ui.close();
+                }
+                if ui.button("Import").clicked() {
+                    match import.art.object(settings) {
+                        Ok(imported) => object = Some(imported),
+                        Err(error) => import.error = Some(format!("{error:#}")),
+                    }
+                }
+            });
+        });
+        if response.should_close() || object.is_some() {
+            self.svg_import = None;
+        }
+        if let Some(object) = object {
+            self.place_on_workplane(object, DVec2::ZERO);
+            self.fit = true;
         }
     }
 
@@ -719,8 +1306,209 @@ impl Editor {
         }
     }
 
+    fn edit_dice(&mut self, face: usize) {
+        let items: Vec<_> = self
+            .selection
+            .iter()
+            .filter_map(|&index| {
+                let Shape::Die(die) = &self.scene.objects[index].shape else {
+                    return None;
+                };
+                Some((index, die.clone()))
+            })
+            .collect();
+        if !items.is_empty() && items.len() == self.selection.len() {
+            self.picking_die_face = false;
+            self.dice_dialog = Some(DiceDialog::new(items, face));
+        }
+    }
+
+    fn toggle_die_face_picker(&mut self) {
+        self.picking_die_face = !self.picking_die_face;
+        if self.picking_die_face {
+            self.pan_mode = false;
+            self.align_reference = None;
+            self.picking_workplane = false;
+            self.picking_ruler = false;
+            self.set_status("Click a face of the selected die");
+        } else {
+            self.set_status("Die face selection cancelled");
+        }
+    }
+
+    fn pick_die_face(&mut self, ray: (Vec3, Vec3)) {
+        let Some(index) = self.single() else { return };
+        let Shape::Die(die) = &self.scene.objects[index].shape else {
+            return;
+        };
+        if let Some(hit) =
+            viewport::pick_surface(&self.meshes, ray).filter(|hit| hit.index == index)
+        {
+            let object = &self.scene.objects[index];
+            let point = object.linear_transform().inverse()
+                * (hit.plane.origin - DVec3::from_array(object.position));
+            self.edit_dice(die.face_at(point));
+        }
+    }
+
+    fn show_dice_dialog(&mut self, ctx: &egui::Context) {
+        let Some(edit) = &mut self.dice_dialog else {
+            return;
+        };
+        let fonts = self
+            .font_library
+            .as_ref()
+            .map_or(&[][..], |library| library.fonts());
+        let action = edit.show(ctx, fonts);
+        if matches!(action, dice_dialog::Action::Stay) && edit.preview {
+            self.update_dice_preview(ctx);
+            return;
+        }
+        edit.preview_error = None;
+        self.restore_dice_preview();
+        match action {
+            dice_dialog::Action::Stay => {}
+            dice_dialog::Action::Cancel => self.dice_dialog = None,
+            dice_dialog::Action::Apply => {
+                let items = self.dice_dialog.take().expect("open dice dialog").items;
+                self.commit_dice(items);
+            }
+        }
+    }
+
+    fn restore_dice_preview(&mut self) {
+        if let Some(preview) = self.dice_preview.take() {
+            self.meshes = preview.original;
+            self.recolor();
+            self.update_transforms();
+        }
+    }
+
+    fn update_dice_preview(&mut self, ctx: &egui::Context) {
+        const DEBOUNCE: Duration = Duration::from_millis(140);
+        let edit = self.dice_dialog.as_mut().expect("open dice dialog");
+        let preview = self.dice_preview.get_or_insert_with(|| DicePreview {
+            original: self.meshes.clone(),
+            draft: edit.items.clone(),
+            changed: Instant::now(),
+            submitted: false,
+            job: None,
+        });
+        if preview.draft != edit.items {
+            preview.draft.clone_from(&edit.items);
+            preview.changed = Instant::now();
+            preview.submitted = false;
+            edit.preview_error = None;
+        }
+        let ready = preview
+            .job
+            .as_ref()
+            .and_then(|job| match job.result.try_recv() {
+                Ok(result) => Some(result),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Some(Err("Live preview could not finish.".to_owned()))
+                }
+                Err(mpsc::TryRecvError::Empty) => None,
+            });
+        let mut refresh = false;
+        if let Some(result) = ready
+            && preview.job.take().unwrap().draft == edit.items
+        {
+            match result {
+                Ok(replacements) => {
+                    for mesh in replacements {
+                        if let Ok(index) = self
+                            .meshes
+                            .binary_search_by_key(&mesh.index, |mesh| mesh.index)
+                        {
+                            self.meshes[index] = mesh;
+                        } else {
+                            let index = self
+                                .meshes
+                                .partition_point(|current| current.index < mesh.index);
+                            self.meshes.insert(index, mesh);
+                        }
+                    }
+                    edit.preview_error = None;
+                    refresh = true;
+                }
+                Err(error) => edit.preview_error = Some(error),
+            }
+        }
+        if preview.job.is_none() && !preview.submitted {
+            if let Some(delay) = DEBOUNCE.checked_sub(preview.changed.elapsed()) {
+                ctx.request_repaint_after(delay);
+            } else {
+                let objects: Vec<_> = preview
+                    .draft
+                    .iter()
+                    .map(|(index, die)| {
+                        let mut object = self.scene.objects[*index].clone();
+                        object.shape = Shape::Die(die.clone());
+                        (*index, object)
+                    })
+                    .collect();
+                let (sender, result) = mpsc::channel();
+                let context = ctx.clone();
+                let worker = std::thread::Builder::new()
+                    .name("workplane-die-preview".into())
+                    .spawn(move || {
+                        let meshes = objects
+                            .into_iter()
+                            .map(|(index, object)| {
+                                let body = object.solid().map_err(|error| format!("{error:#}"))?;
+                                Ok(DisplayMesh::new(
+                                    index,
+                                    &body,
+                                    DVec3::from_array(object.position),
+                                ))
+                            })
+                            .collect();
+                        let _ = sender.send(meshes);
+                        context.request_repaint();
+                    });
+                preview.submitted = true;
+                match worker {
+                    Ok(_) => {
+                        preview.job = Some(DicePreviewJob {
+                            draft: preview.draft.clone(),
+                            result,
+                        })
+                    }
+                    Err(error) => {
+                        edit.preview_error = Some(format!("Could not start live preview: {error}"))
+                    }
+                }
+            }
+        }
+        if refresh {
+            self.recolor();
+            self.update_transforms();
+            ctx.request_repaint();
+        }
+    }
+
+    fn commit_dice(&mut self, items: Vec<(usize, Die)>) {
+        let count = items.len();
+        self.change(|app| {
+            for (index, die) in items {
+                app.scene.objects[index].shape = Shape::Die(die);
+            }
+        });
+        self.set_status(format!(
+            "Updated {count} {}",
+            if count == 1 { "die" } else { "dice" }
+        ));
+    }
+
     fn shortcuts(&mut self, ctx: &egui::Context) {
-        if self.dimension_edit.is_some() || editing_text(ctx) {
+        if self.managing_fonts
+            || self.dimension_edit.is_some()
+            || self.svg_import.is_some()
+            || self.text_edit.is_some()
+            || self.dice_dialog.is_some()
+            || editing_text(ctx)
+        {
             return;
         }
         let menu = |key, shift| {
@@ -778,7 +1566,9 @@ impl Editor {
             self.delete();
         }
         if pressed(Key::Escape) {
-            if self.picking_workplane {
+            if self.picking_die_face {
+                self.toggle_die_face_picker();
+            } else if self.picking_workplane {
                 self.toggle_workplane_picker();
             } else if self.picking_ruler {
                 self.toggle_ruler_picker();
@@ -1065,22 +1855,55 @@ impl Editor {
                             self.set_status("New project");
                         }
                     }
-                    if ui.button("Open…     ⌘O").clicked() {
+                    if ui
+                        .add(egui::Button::new("Open…").shortcut_text(command_shortcut(
+                            ctx,
+                            Key::O,
+                            false,
+                        )))
+                        .clicked()
+                    {
                         ui.close();
                         self.open_dialog();
                     }
-                    if ui.button("Save     ⌘S").clicked() {
+                    if ui
+                        .add(egui::Button::new("Save").shortcut_text(command_shortcut(
+                            ctx,
+                            Key::S,
+                            false,
+                        )))
+                        .clicked()
+                    {
                         ui.close();
                         self.save(false);
                     }
-                    if ui.button("Save As…     ⇧⌘S").clicked() {
+                    if ui
+                        .add(
+                            egui::Button::new("Save As…").shortcut_text(command_shortcut(
+                                ctx,
+                                Key::S,
+                                true,
+                            )),
+                        )
+                        .clicked()
+                    {
                         ui.close();
                         self.save(true);
+                    }
+                    if ui.button("Manage Fonts…").clicked() {
+                        ui.close();
+                        self.font_library = FontLibrary::user();
+                        self.font_error = None;
+                        self.managing_fonts = true;
                     }
                     ui.separator();
                     if ui.button("Import STL…").clicked() {
                         ui.close();
-                        self.import();
+                        self.import(ctx);
+                    }
+                    if ui.button("Import SVG…").clicked() {
+                        ui.close();
+                        self.import_svg();
                     }
                     if ui.button("Export STL…").clicked() {
                         ui.close();
@@ -1093,10 +1916,16 @@ impl Editor {
                     .and_then(|p| p.file_stem())
                     .and_then(|s| s.to_str())
                     .unwrap_or("Untitled");
-                ui.label(format!(
-                    "{title}{}",
-                    if self.scene == self.saved { "" } else { " •" }
-                ));
+                ui.scope(|ui| {
+                    ui.set_max_width(125.);
+                    ui.add(
+                        egui::Label::new(format!(
+                            "{title}{}",
+                            if self.scene == self.saved { "" } else { " •" }
+                        ))
+                        .truncate(),
+                    );
+                });
                 ui.separator();
                 if ui
                     .add_enabled(!self.undo.is_empty(), egui::Button::new("Undo"))
@@ -1112,7 +1941,7 @@ impl Editor {
                 }
                 if ui
                     .add_enabled(self.selection.len() >= 2, egui::Button::new("Group"))
-                    .on_hover_text("⌘G")
+                    .on_hover_text(command_shortcut(ctx, Key::G, false))
                     .clicked()
                 {
                     self.group();
@@ -1132,7 +1961,7 @@ impl Editor {
                     .is_some_and(|i| matches!(self.scene.objects[i].shape, Shape::Group(_)));
                 if ui
                     .add_enabled(grouped, egui::Button::new("Ungroup"))
-                    .on_hover_text("⇧⌘G")
+                    .on_hover_text(command_shortcut(ctx, Key::G, true))
                     .clicked()
                 {
                     self.ungroup();
@@ -1140,6 +1969,17 @@ impl Editor {
                 if ui.button("Fit").on_hover_text("F").clicked() {
                     self.fit = true;
                 }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if transfer_button(ui, "Export STL", "STL", true).clicked() {
+                        self.export();
+                    }
+                    if transfer_button(ui, "Import STL", "STL", false).clicked() {
+                        self.import(ctx);
+                    }
+                    if transfer_button(ui, "Import SVG", "SVG", false).clicked() {
+                        self.import_svg();
+                    }
+                });
             });
             ui.add_space(5.);
         });
@@ -1151,34 +1991,68 @@ impl Editor {
             .resizable(false)
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
-                    ui.heading("Shapes");
-                    for (row, entries) in PALETTE.chunks(4).enumerate() {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().button_padding = egui::vec2(4., 4.);
-                            for (column, &(primitive, _)) in entries.iter().enumerate() {
-                                let texture = self.thumbnails[row * 4 + column].id();
-                                let image = egui::Image::new((texture, egui::vec2(36., 36.)));
-                                let response = ui.add_sized(
-                                    [47., 46.],
-                                    egui::Button::image(image).sense(egui::Sense::click_and_drag()),
-                                );
-                                response.widget_info(|| {
-                                    egui::WidgetInfo::labeled(
-                                        egui::WidgetType::Button,
-                                        true,
-                                        primitive.name(),
-                                    )
-                                });
-                                response.dnd_set_drag_payload(primitive);
-                                if response.clicked() {
-                                    self.add_primitive(primitive);
+                    for (title, first, last, columns) in
+                        [("Shapes", 0, 9, 4), ("Editable dice", 9, PALETTE.len(), 3)]
+                    {
+                        ui.heading(title);
+                        for (row, entries) in PALETTE[first..last].chunks(columns).enumerate() {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().button_padding = egui::vec2(4., 4.);
+                                for (column, &(primitive, _)) in entries.iter().enumerate() {
+                                    let texture =
+                                        self.thumbnails[first + row * columns + column].id();
+                                    let image = egui::Image::new((texture, egui::vec2(36., 36.)));
+                                    let response = if first == 0 {
+                                        ui.add_sized(
+                                            [47., 46.],
+                                            egui::Button::image(image)
+                                                .sense(egui::Sense::click_and_drag()),
+                                        )
+                                    } else {
+                                        let (rect, response) = ui.allocate_exact_size(
+                                            egui::vec2(67., 42.),
+                                            egui::Sense::click_and_drag(),
+                                        );
+                                        let visuals = ui.style().interact(&response);
+                                        ui.painter().rect_filled(
+                                            rect,
+                                            visuals.corner_radius,
+                                            visuals.weak_bg_fill,
+                                        );
+                                        image.paint_at(
+                                            ui,
+                                            egui::Rect::from_center_size(
+                                                rect.center_top() + egui::vec2(0., 15.),
+                                                egui::vec2(29., 29.),
+                                            ),
+                                        );
+                                        ui.painter().text(
+                                            rect.center_bottom() - egui::vec2(0., 2.),
+                                            egui::Align2::CENTER_BOTTOM,
+                                            primitive.name(),
+                                            egui::FontId::proportional(10.),
+                                            visuals.text_color(),
+                                        );
+                                        response
+                                    };
+                                    response.widget_info(|| {
+                                        egui::WidgetInfo::labeled(
+                                            egui::WidgetType::Button,
+                                            true,
+                                            primitive.name(),
+                                        )
+                                    });
+                                    response.dnd_set_drag_payload(primitive);
+                                    if response.clicked() {
+                                        self.add_primitive(primitive);
+                                    }
+                                    response.on_hover_text(format!(
+                                        "{} · Click to add or drag to the workplane",
+                                        primitive.name()
+                                    ));
                                 }
-                                response.on_hover_text(format!(
-                                    "{} · Click to add or drag to the workplane",
-                                    primitive.name()
-                                ));
-                            }
-                        });
+                            });
+                        }
                     }
                     ui.separator();
                     ui.heading("Objects");
@@ -1222,7 +2096,38 @@ impl Editor {
                             self.toggle_holes(true);
                         }
                     });
+                    if self
+                        .selection
+                        .iter()
+                        .all(|&index| matches!(self.scene.objects[index].shape, Shape::Die(_)))
+                    {
+                        ui.horizontal(|ui| {
+                            if ui
+                                .button(if self.selection.len() == 1 {
+                                    "Edit die…"
+                                } else {
+                                    "Edit dice…"
+                                })
+                                .clicked()
+                            {
+                                self.edit_dice(0);
+                            }
+                            if self.selection.len() == 1
+                                && ui
+                                    .selectable_label(self.picking_die_face, "Pick face")
+                                    .clicked()
+                            {
+                                self.toggle_die_face_picker();
+                            }
+                        });
+                    }
                     if let Some(i) = self.single() {
+                        if let Shape::Text(text) = &self.scene.objects[i].shape {
+                            ui.label(egui::RichText::new(&text.content).strong());
+                            if ui.button("Edit text…").clicked() {
+                                self.edit_text(TextTarget::Edit(i));
+                            }
+                        }
                         self.properties(ui, i);
                     }
                     ui.horizontal(|ui| {
@@ -1233,7 +2138,11 @@ impl Editor {
                         {
                             self.drop_to_plane();
                         }
-                        if ui.button("Duplicate").on_hover_text("⌘D").clicked() {
+                        if ui
+                            .button("Duplicate")
+                            .on_hover_text(command_shortcut(ctx, Key::D, false))
+                            .clicked()
+                        {
                             self.duplicate();
                         }
                         if ui.button("Delete").clicked() {
@@ -1329,10 +2238,33 @@ impl Editor {
                     );
                     ui.end_row();
                 }
+                if self.workplane.is_some() {
+                    ui.label("Workplane angle");
+                    edit(
+                        ui.add(
+                            egui::DragValue::from_get_set(|angle| {
+                                let current = object.workplane_angle(plane.basis);
+                                if let Some(angle) = angle.filter(|angle| angle.is_finite()) {
+                                    object.turn(plane.normal(), angle - current);
+                                }
+                                object.workplane_angle(plane.basis)
+                            })
+                            .speed(1.)
+                            .range(-180. ..=180.)
+                            .suffix("°"),
+                        )
+                        .on_hover_text("Rotate within the workplane"),
+                    );
+                    ui.end_row();
+                }
             });
+        if self.workplane.is_some() && ui.button("Align axes to workplane").clicked() {
+            object.align_to_plane(plane.basis);
+            changed = true;
+        }
         if changed {
             self.field_edit.get_or_insert(before);
-            self.rebuild();
+            self.refresh_pose(i);
         }
         if !active && let Some(original) = self.field_edit.take() {
             self.checkpoint(original);
@@ -1389,7 +2321,10 @@ impl Editor {
                     (self.camera.distance * (-zoom * 0.0025).exp()).clamp(5., 1e6);
             }
         }
-        if (self.picking_workplane || self.picking_ruler) && !grab && response.hovered() {
+        if (self.picking_workplane || self.picking_ruler || self.picking_die_face)
+            && !grab
+            && response.hovered()
+        {
             ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
         }
         let matrix = self.camera.matrix(rect);
@@ -1425,6 +2360,8 @@ impl Editor {
                 self.pick_workplane(ray);
             } else if self.picking_ruler {
                 self.pick_ruler(matrix, rect, pointer);
+            } else if self.picking_die_face {
+                self.pick_die_face(ray);
             } else if hovered_handle.is_none() {
                 let picked = viewport::pick(&self.meshes, ray);
                 if self.align_reference.is_some() && !extend {
@@ -1439,6 +2376,7 @@ impl Editor {
         if self.align_reference.is_none()
             && !self.picking_workplane
             && !self.picking_ruler
+            && !self.picking_die_face
             && self.pan_drag.is_none()
             && response.drag_started_by(PointerButton::Primary)
             && let Some(pointer) = ctx.input(|i| i.pointer.press_origin())
@@ -1457,9 +2395,9 @@ impl Editor {
                         control,
                         bounds_min: mesh.bounds_min(),
                         dimensions: mesh.dimensions,
-                        footprint: control
-                            .footprint_directions()
-                            .map(|_| mesh.footprint(self.active_workplane())),
+                        footprint: (control.footprint_directions().is_some()
+                            || control == Handle::Turn)
+                            .then(|| mesh.footprint(self.active_workplane())),
                     },
                 });
             } else if let Some(index) = viewport::pick(&self.meshes, hit(pointer)) {
@@ -1487,6 +2425,7 @@ impl Editor {
                     | Some(Gesture::Handle {
                         control: Handle::Lift
                             | Handle::Height
+                            | Handle::Turn
                             | Handle::Corner(_)
                             | Handle::Edge { .. },
                         ..
@@ -1516,7 +2455,7 @@ impl Editor {
                 matrix,
                 workplane: self.workplane,
                 geometry: Arc::clone(&self.geometry),
-                translations: Arc::clone(&self.translations),
+                transforms: Arc::clone(&self.transforms),
             },
         ));
         self.selection_guides(ui, matrix, rect);
@@ -1642,7 +2581,15 @@ impl Editor {
         matrix: glam::Mat4,
         rect: egui::Rect,
     ) -> Option<(usize, Vec<(Handle, egui::Pos2)>)> {
-        if self.pan_mode || self.picking_workplane || self.picking_ruler {
+        if self.pan_mode
+            || self.picking_workplane
+            || self.picking_ruler
+            || self.picking_die_face
+            || self
+                .dice_dialog
+                .as_ref()
+                .is_some_and(|dialog| dialog.preview)
+        {
             return None;
         }
         let index = self.single()?;
@@ -1656,11 +2603,13 @@ impl Editor {
                 handles.push((Handle::Height, top + egui::vec2(32., 0.)));
             }
         }
-        let turn = Vec3::new(mesh.min().x - 6., mesh.max().y + 6., mesh.min().z);
-        if let Some(position) = viewport::project(matrix, rect, turn) {
+        let footprint = mesh.footprint(self.active_workplane());
+        let corner = footprint.point(DVec2::Y);
+        let margin = (footprint.span.max_element() * 0.24).clamp(1.5, 6.);
+        let turn = corner + footprint.basis * DVec3::new(-margin, margin, 0.);
+        if let Some(position) = viewport::project(matrix, rect, turn.as_vec3()) {
             handles.push((Handle::Turn, position));
         }
-        let footprint = mesh.footprint(self.active_workplane());
         if footprint.span.min_element() > 0. {
             let corners = FOOTPRINT_CORNERS.map(Handle::Corner);
             let edges = [0, 1]
@@ -1687,7 +2636,6 @@ impl Editor {
         };
         let ray = |p| viewport::ray(matrix, rect, p);
         let snap = |value: f64| (value / self.snap).round() * self.snap;
-        let changed;
         match drag.gesture {
             Gesture::Move { plane } => {
                 let (Some(start), Some(end)) = (
@@ -1709,7 +2657,6 @@ impl Editor {
                     })
                     .collect();
                 self.move_objects(positions);
-                return;
             }
             Gesture::Handle {
                 index,
@@ -1719,7 +2666,6 @@ impl Editor {
                 footprint,
             } => {
                 let mut next = drag.scene.objects[index].clone();
-                let pivot = Vec3::from_array(next.position.map(|p| p as f32));
                 match control {
                     Handle::Corner(_) | Handle::Edge { .. } => {
                         let footprint = footprint.expect("footprint drag");
@@ -1775,24 +2721,30 @@ impl Editor {
                         }
                     }
                     Handle::Turn => {
+                        let basis = footprint.expect("turn drag").basis;
+                        let plane = Workplane {
+                            origin: DVec3::from_array(next.position),
+                            basis,
+                        };
                         let (Some(a), Some(b)) = (
-                            viewport::plane(ray(drag.start), pivot.z),
-                            viewport::plane(ray(pointer), pivot.z),
+                            plane.intersect(ray(drag.start)),
+                            plane.intersect(ray(pointer)),
                         ) else {
                             return;
                         };
-                        let angle = |p: Vec3| (p.y - pivot.y).atan2(p.x - pivot.x);
-                        let delta = f64::from((angle(b) - angle(a)).to_degrees());
-                        next.rotation[2] =
-                            (next.rotation[2] + delta.round() + 180.).rem_euclid(360.) - 180.;
+                        if a.length_squared() < 1e-12 || b.length_squared() < 1e-12 {
+                            return;
+                        }
+                        let delta = a.perp_dot(b).atan2(a.dot(b)).to_degrees();
+                        let step = if shift { 15. } else { 1. };
+                        next.turn(plane.normal(), (delta / step).round() * step);
                     }
                 }
-                changed = next != self.scene.objects[index];
-                self.scene.objects[index] = next;
+                if next != self.scene.objects[index] {
+                    self.scene.objects[index] = next;
+                    self.refresh_pose(index);
+                }
             }
-        }
-        if changed {
-            self.rebuild();
         }
     }
 
@@ -1803,19 +2755,15 @@ impl Editor {
             .iter()
             .filter(|m| self.selection.contains(&m.index))
         {
-            let [x0, y0, z0] = mesh.min().to_array();
-            let [x1, y1, z1] = mesh.max().to_array();
-            let corners = [
-                [x0, y0, z0],
-                [x1, y0, z0],
-                [x1, y1, z0],
-                [x0, y1, z0],
-                [x0, y0, z1],
-                [x1, y0, z1],
-                [x1, y1, z1],
-                [x0, y1, z1],
-            ];
-            let points = corners.map(|p| viewport::project(matrix, rect, Vec3::from_array(p)));
+            let footprint = mesh.footprint(self.active_workplane());
+            let points: [_; 8] = std::array::from_fn(|index| {
+                let fraction = DVec2::from_array(
+                    FOOTPRINT_CORNERS[index % 4].map(|high| if high { 1. } else { 0. }),
+                );
+                let point = footprint.point(fraction)
+                    + footprint.basis.z_axis * if index >= 4 { footprint.height } else { 0. };
+                viewport::project(matrix, rect, point.as_vec3())
+            });
             for (a, b) in [
                 (0, 1),
                 (1, 2),
@@ -1959,6 +2907,13 @@ impl Editor {
                     }
                     Handle::Turn => {
                         painter.circle_stroke(p, 5., egui::Stroke::new(1.5_f32, ACCENT));
+                        if hovering.is_some_and(|pointer| pointer.distance(p) <= control.radius()) {
+                            measurement_label(
+                                &painter,
+                                p + egui::vec2(0., -19.),
+                                "Rotate on workplane",
+                            );
+                        }
                     }
                 }
             }
@@ -1975,6 +2930,72 @@ fn measurement_label(painter: &egui::Painter, position: egui::Pos2, label: &str)
     let bounds = egui::Rect::from_center_size(position, galley.size());
     painter.rect_filled(bounds.expand2(egui::vec2(5., 3.)), 3., BACKGROUND);
     painter.galley(bounds.min, galley, Color32::WHITE);
+}
+
+fn transfer_button(ui: &mut egui::Ui, name: &str, format: &str, export: bool) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(34., 30.), egui::Sense::click());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, name));
+    if ui.is_rect_visible(rect) {
+        let visual = ui.style().interact(&response);
+        let painter = ui.painter();
+        painter.rect(
+            rect,
+            visual.corner_radius,
+            visual.weak_bg_fill,
+            visual.bg_stroke,
+            egui::StrokeKind::Inside,
+        );
+        let stroke = egui::Stroke::new(1.25_f32, visual.fg_stroke.color);
+        let center = rect.center();
+        let point = |x, y| center + egui::vec2(x, y);
+        let direction = if export { -1. } else { 1. };
+        let tip = point(0., -5. + 4. * direction);
+        painter.line_segment([point(0., -5. - 4. * direction), tip], stroke);
+        painter.line_segment([tip + egui::vec2(-3.2, -3.2 * direction), tip], stroke);
+        painter.line_segment([tip + egui::vec2(3.2, -3.2 * direction), tip], stroke);
+        painter.add(egui::Shape::line(
+            vec![
+                point(-7., -0.5),
+                point(-7., 2.5),
+                point(7., 2.5),
+                point(7., -0.5),
+            ],
+            stroke,
+        ));
+        painter.text(
+            point(0., 8.),
+            egui::Align2::CENTER_CENTER,
+            format,
+            egui::FontId::proportional(8.5),
+            stroke.color,
+        );
+    }
+    response.on_hover_text(name)
+}
+
+fn lettering_family(font: &TextFont) -> egui::FontFamily {
+    egui::FontFamily::Name(font.name().into())
+}
+
+fn lettering_preview(ctx: &egui::Context, font: &TextFont) -> egui::FontFamily {
+    let TextFont::Custom(font) = font else {
+        return lettering_family(font);
+    };
+    let name = font.preview_name();
+    let family = egui::FontFamily::Name(name.as_str().into());
+    if ctx.fonts(|fonts| fonts.families().contains(&family)) {
+        return family;
+    }
+    use egui::epaint::text::{FontInsert, FontPriority, InsertFontFamily};
+    ctx.add_font(FontInsert::new(
+        &name,
+        egui::FontData::from_owned(font.bytes().to_vec()),
+        vec![InsertFontFamily {
+            family,
+            priority: FontPriority::Highest,
+        }],
+    ));
+    egui::FontFamily::Proportional
 }
 
 fn dimension_label_positions(
@@ -2041,6 +3062,9 @@ fn dimension_label_positions(
 
 impl eframe::App for Editor {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        if self.dice_dialog.is_none() {
+            self.finish_stl_import();
+        }
         if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             if self.confirm_discard() {
@@ -2077,6 +3101,10 @@ impl eframe::App for Editor {
             .frame(egui::Frame::NONE)
             .show(ctx, |ui| self.viewport(ui));
         self.show_dimension_edit(ctx);
+        self.show_svg_import(ctx);
+        self.show_text_edit(ctx);
+        self.show_dice_dialog(ctx);
+        self.manage_fonts(ctx);
         if let Some(before) = &self.field_edit
             && !ctx.wants_keyboard_input()
             && !ctx.input(|i| i.pointer.primary_down())
@@ -2090,6 +3118,75 @@ impl eframe::App for Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dice_batch_edit_is_one_undo_step_and_preserves_individual_marks() {
+        use crate::dice::Mark;
+        let ctx = egui::Context::default();
+        let mut editor = Editor::new(&ctx, None);
+        for (kind, text) in [(DieKind::D6, "A"), (DieKind::D20, "8")] {
+            let mut die = Die::new(kind);
+            die.faces[1].mark = Mark::Text(text.into());
+            editor.add(Object::new(Shape::Die(die), [0.; 3]));
+        }
+        editor.select(Some(0), true);
+        let before = editor.scene.clone();
+        editor.edit_dice(0);
+        let mut edit = editor.dice_dialog.take().unwrap();
+        assert_eq!(edit.items.len(), 2);
+        for (_, die) in &mut edit.items {
+            die.depth = 0.7;
+            die.bumpers = true;
+        }
+        editor.commit_dice(edit.items);
+        for (object, text) in editor.scene.objects.iter().zip(["A", "8"]) {
+            let Shape::Die(die) = &object.shape else {
+                panic!("expected die")
+            };
+            assert!(die.bumpers);
+            assert_eq!(die.depth, 0.7);
+            assert_eq!(die.faces[1].mark, Mark::Text(text.into()));
+        }
+        editor.undo(false);
+        assert_eq!(editor.scene, before);
+    }
+
+    #[test]
+    fn die_live_preview_updates_only_display_and_restores_original_mesh() {
+        let ctx = egui::Context::default();
+        let mut editor = Editor::new(&ctx, None);
+        editor.add(Primitive::EditableDie(DieKind::D6).object([0.; 3]));
+        editor.edit_dice(0);
+        let before = editor.scene.clone();
+        let history = editor.undo.len();
+        let original = Arc::clone(&editor.meshes[0].facets);
+        let edit = editor.dice_dialog.as_mut().unwrap();
+        edit.items[0].1.number_faces();
+        edit.preview = true;
+        editor.update_dice_preview(&ctx);
+        editor.dice_preview.as_mut().unwrap().changed -= Duration::from_secs(1);
+        editor.update_dice_preview(&ctx);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while editor.dice_preview.as_ref().unwrap().job.is_some() {
+            assert!(Instant::now() < deadline, "preview worker did not finish");
+            std::thread::sleep(Duration::from_millis(5));
+            editor.update_dice_preview(&ctx);
+        }
+        let edit = editor.dice_dialog.as_ref().unwrap();
+        assert_eq!(edit.preview_error, None);
+        assert!(editor.meshes[0].facets.len() > original.len());
+        assert_eq!(editor.scene, before);
+        assert_eq!(editor.undo.len(), history);
+        let preview_geometry = Arc::clone(&editor.geometry);
+        editor.update_dice_preview(&ctx);
+        assert!(editor.dice_preview.as_ref().unwrap().job.is_none());
+        assert!(Arc::ptr_eq(&preview_geometry, &editor.geometry));
+
+        editor.restore_dice_preview();
+        assert!(Arc::ptr_eq(&original, &editor.meshes[0].facets));
+        assert_eq!(editor.scene, before);
+        assert_eq!(editor.undo.len(), history);
+    }
 
     #[test]
     fn dragging_a_boolean_group_reuses_meshes_and_updates_picking_and_bounds() {
@@ -2129,7 +3226,7 @@ mod tests {
             assert!(Arc::ptr_eq(&geometry, &editor.geometry));
             assert_eq!(facets, editor.meshes[0].facets.as_ptr());
             assert_eq!(other_facets, editor.meshes[1].facets.as_ptr());
-            assert_eq!(editor.translations[0], [distance as f32, 0., 0., 0.]);
+            assert_eq!(editor.transforms[0].model[3], [distance as f32, 0., 0., 1.]);
         }
         let offset = DVec3::new(16., 0., 0.);
         let after = editor.meshes[0].footprint(ground);
@@ -2441,6 +3538,120 @@ mod tests {
                 assert_eq!(editor.scene, original);
             }
         }
+    }
+
+    #[test]
+    fn turn_handle_rotates_svg_in_plane_and_preserves_depth_and_alignment() {
+        let ctx = egui::Context::default();
+        let mut editor = Editor::new(&ctx, None);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mark.svg");
+        std::fs::write(&path, r#"<svg xmlns="http://www.w3.org/2000/svg" width="12mm" height="4mm" viewBox="0 0 12 4"><rect width="12" height="4"/></svg>"#).unwrap();
+        let art = svg::Svg::open(&path).unwrap();
+        let plane = Workplane::from_face(
+            DVec3::new(1., 2., 4.),
+            DVec3::new(0.35, -0.5, 1.).normalize(),
+        );
+        editor.set_workplane(Some(plane));
+        let object = art
+            .object(&svg::Settings {
+                height: 2.,
+                ..Default::default()
+            })
+            .unwrap();
+        editor.place_on_workplane(object, DVec2::ZERO);
+        let original = editor.scene.clone();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(850., 600.));
+        let matrix = editor.camera.matrix(rect);
+        let (_, handles) = editor.handles(matrix, rect).unwrap();
+        let start = handles
+            .into_iter()
+            .find(|(kind, _)| *kind == Handle::Turn)
+            .unwrap()
+            .1;
+        let point = plane.intersect(viewport::ray(matrix, rect, start)).unwrap();
+        let end = viewport::project(
+            matrix,
+            rect,
+            plane.point(DVec2::new(-point.y, point.x)).as_vec3(),
+        )
+        .unwrap();
+        let mut frame = |events| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(rect),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| editor.viewport(ui));
+                },
+            );
+        };
+        let click = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(vec![]);
+        frame(vec![egui::Event::PointerMoved(start), click(start, true)]);
+        frame(vec![egui::Event::PointerMoved(start.lerp(end, 0.6))]);
+        frame(vec![egui::Event::PointerMoved(end), click(end, false)]);
+        let turned = &editor.scene.objects[0];
+        assert!((turned.workplane_angle(plane.basis) - 90.).abs() < 1e-8);
+        assert_eq!(turned.position, original.objects[0].position);
+        assert!(editor.meshes[0].clearance(plane).abs() < 1e-8);
+        assert!(
+            editor.meshes[0]
+                .footprint(plane)
+                .dimensions()
+                .distance(DVec3::new(4., 12., 2.))
+                < 1e-6
+        );
+        editor.undo(false);
+        assert_eq!(editor.scene, original);
+    }
+
+    #[test]
+    fn editable_text_engraves_on_a_sloped_face_and_survives_round_trip() {
+        let ctx = egui::Context::default();
+        let mut editor = Editor::new(&ctx, None);
+        let plane =
+            Workplane::from_face(DVec3::new(0., 0., 3.), DVec3::new(0., -1., 2.).normalize());
+        editor.set_workplane(Some(plane));
+        editor.add_primitive(Primitive::Box);
+        let face = Workplane {
+            origin: plane.origin + plane.normal() * 20.,
+            ..plane
+        };
+        editor.set_workplane(Some(face));
+        let text = Text {
+            content: "8".into(),
+            size: 5.,
+            depth: 1.5,
+            font: TextFont::LibreBaskerville,
+        };
+        editor.place_on_workplane(Object::new(Shape::Text(text.clone()), [0.; 3]), DVec2::ZERO);
+        let volume_before = editor.scene.objects[0].solid().unwrap().volume();
+        let cut_position = face.origin - face.normal() * 0.9;
+        editor.commit_positions(vec![(1, cut_position.to_array())]);
+        editor.toggle_holes(true);
+        editor.select(Some(0), true);
+        editor.group();
+        assert!(editor.scene.objects[0].solid().unwrap().volume() < volume_before - 1.);
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("engraved.workplane");
+        let stl = dir.path().join("engraved.stl");
+        model::save(&editor.scene, &project).unwrap();
+        let reopened = model::open(&project).unwrap();
+        let children = model::ungroup(&reopened.objects[0]).unwrap();
+        assert!(children[1].hole);
+        assert_eq!(children[1].shape, Shape::Text(text));
+        model::export(&reopened, &stl).unwrap();
+        model::import(&stl).unwrap();
     }
 
     #[test]

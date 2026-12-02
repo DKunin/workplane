@@ -21,6 +21,7 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$iconset"
 cp -X "$target_dir/$platform/release/workplane" "$app/Contents/MacOS/"
 cp -X macos/Info.plist "$app/Contents/"
 cp -X LICENSE THIRD_PARTY_NOTICES.txt "$app/Contents/Resources/"
+cp -X assets/fonts/LibreBaskerville-OFL.txt "$app/Contents/Resources/"
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $version" "$app/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $version" "$app/Contents/Info.plist"
 

@@ -14,7 +14,7 @@ use manifold_rust::{
 };
 use serde::{Deserialize, Serialize};
 
-const VERSION: u32 = 2;
+const VERSION: u32 = 4;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Scene {
@@ -46,6 +46,8 @@ pub struct Object {
 pub enum Shape {
     Box { size: [f64; 3] },
     Cylinder { size: [f64; 3], sides: i32 },
+    Text(crate::lettering::Text),
+    Die(crate::dice::Die),
     Mesh(Arc<Mesh>),
     Group(Vec<Object>),
 }
@@ -68,10 +70,16 @@ impl Footprint {
     }
 }
 
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Mesh {
     pub vertices: Vec<[f32; 3]>,
     pub faces: Vec<[usize; 3]>,
+}
+
+impl PartialEq for Mesh {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other) || (self.vertices == other.vertices && self.faces == other.faces)
+    }
 }
 
 impl Object {
@@ -79,6 +87,8 @@ impl Object {
         let name = match &shape {
             Shape::Box { .. } => "Box",
             Shape::Cylinder { .. } => "Cylinder",
+            Shape::Text(_) => "Text",
+            Shape::Die(die) => die.kind.name(),
             Shape::Mesh(_) => "Imported STL",
             Shape::Group(_) => "Group",
         };
@@ -110,11 +120,45 @@ impl Object {
         DQuat::from_euler(glam::EulerRot::ZYX, z, y, x)
     }
 
+    pub fn set_orientation(&mut self, orientation: DQuat) {
+        let (z, y, x) = orientation.to_euler(glam::EulerRot::ZYX);
+        self.rotation = [x.to_degrees(), y.to_degrees(), z.to_degrees()];
+    }
+
+    pub fn workplane_angle(&self, basis: DMat3) -> f64 {
+        let orientation = self.orientation();
+        let local = basis.transpose() * (orientation * DVec3::X);
+        let heading = if local.truncate().length_squared() > 1e-12 {
+            local.truncate()
+        } else {
+            let local = basis.transpose() * (orientation * DVec3::Y);
+            DVec2::new(local.y, -local.x)
+        };
+        heading.y.atan2(heading.x).to_degrees()
+    }
+
+    pub fn turn(&mut self, axis: DVec3, degrees: f64) {
+        if degrees != 0. {
+            self.set_orientation(
+                DQuat::from_axis_angle(axis, degrees.to_radians()) * self.orientation(),
+            );
+        }
+    }
+
+    pub fn align_to_plane(&mut self, basis: DMat3) {
+        let angle = self.workplane_angle(basis).to_radians();
+        self.set_orientation(DQuat::from_mat3(&basis) * DQuat::from_rotation_z(angle));
+    }
+
     fn stretch_matrix(&self) -> DMat3 {
         self.stretch
             .as_ref()
             .map(DMat3::from_cols_array_2d)
             .unwrap_or(DMat3::IDENTITY)
+    }
+
+    pub fn linear_transform(&self) -> DMat3 {
+        DMat3::from_quat(self.orientation()) * self.stretch_matrix()
     }
 
     fn set_stretch(&mut self, stretch: DMat3) {
@@ -271,6 +315,8 @@ impl Object {
                 Manifold::cylinder(size[2], 0.5, 0.5, *sides).scale(vector([size[0], size[1], 1.]))
             }
             Shape::Mesh(mesh) => mesh.solid()?,
+            Shape::Text(text) => text.solid()?,
+            Shape::Die(die) => die.solid()?,
             Shape::Group(objects) => grouped_solid(objects)?,
         };
         let body = if let Some(stretch) = self.stretch {
@@ -426,7 +472,7 @@ pub fn ungroup(object: &Object) -> Result<Vec<Object>> {
 }
 
 impl Mesh {
-    fn solid(&self) -> Result<Manifold> {
+    pub(crate) fn solid(&self) -> Result<Manifold> {
         ensure!(!self.faces.is_empty(), "STL has no triangles");
         ensure!(
             self.vertices.iter().flatten().all(|v| v.is_finite()),
@@ -466,6 +512,26 @@ pub fn triangles(body: &Manifold) -> impl Iterator<Item = [DVec3; 3]> + '_ {
         mesh.get_tri_verts(index)
             .map(|i| DVec3::from_array(mesh.get_vert_pos(i as usize)))
     })
+}
+
+pub fn mesh_object(name: &str, body: Manifold) -> Result<Object> {
+    let mesh = valid(body)?.get_mesh_gl64(-1);
+    let mesh = Mesh {
+        vertices: (0..mesh.num_vert())
+            .map(|index| {
+                DVec3::from_array(mesh.get_vert_pos(index))
+                    .as_vec3()
+                    .to_array()
+            })
+            .collect(),
+        faces: (0..mesh.num_tri())
+            .map(|index| mesh.get_tri_verts(index).map(|vertex| vertex as usize))
+            .collect(),
+    };
+    mesh.solid()?;
+    let mut object = Object::new(Shape::Mesh(Arc::new(mesh)), [0.; 3]);
+    object.name = name.into();
+    Ok(object)
 }
 
 fn read_stl(reader: &mut (impl Read + Seek)) -> Result<Mesh> {
@@ -556,7 +622,7 @@ pub fn save(scene: &Scene, path: &Path) -> Result<()> {
     })
 }
 
-fn atomic_write(
+pub(crate) fn atomic_write(
     path: &Path,
     write: impl FnOnce(&mut BufWriter<&mut File>) -> Result<()>,
 ) -> Result<()> {

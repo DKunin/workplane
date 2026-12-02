@@ -1,14 +1,18 @@
-use std::{cell::Cell, sync::Arc};
+use std::{cell::Cell, collections::HashMap, sync::Arc};
 
 use bytemuck::{Pod, Zeroable};
 use eframe::{
     egui,
     egui_wgpu::{self, wgpu},
 };
-use glam::{DMat3, DVec2, DVec3, Mat4, Vec3, Vec4};
+use glam::{DMat3, DMat4, DVec2, DVec3, Mat4, Vec3, Vec4};
+use manifold_rust::manifold::Manifold;
 use wgpu::util::DeviceExt;
 
-use crate::model::Footprint;
+use crate::{
+    dense_mesh::{self, DenseMesh, triangle_hit},
+    model::{Footprint, Mesh, Object},
+};
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
@@ -16,6 +20,7 @@ pub struct Vertex {
     position: [f32; 3],
     color: [f32; 4],
     object: u32,
+    normal: [f32; 3],
 }
 
 impl Vertex {
@@ -24,6 +29,7 @@ impl Vertex {
             position: position.to_array(),
             color,
             object,
+            normal: [0.; 3],
         }
     }
 }
@@ -35,32 +41,143 @@ struct PlaneBounds {
     max: DVec3,
 }
 
+#[derive(Clone)]
 pub struct DisplayMesh {
     pub index: usize,
-    pub facets: Vec<[DVec3; 3]>,
+    pub facets: Arc<Vec<[DVec3; 3]>>,
+    edges: Arc<Vec<[Vec3; 2]>>,
     bounds_min: DVec3,
     pub dimensions: DVec3,
     evaluated_at: DVec3,
     pub position: DVec3,
     plane_bounds: Cell<Option<PlaneBounds>>,
+    dense: Option<Arc<DenseMesh>>,
+    linear: DMat3,
 }
 
 impl DisplayMesh {
-    pub fn new(
-        index: usize,
-        facets: Vec<[DVec3; 3]>,
-        min: DVec3,
-        max: DVec3,
-        position: DVec3,
-    ) -> Self {
+    pub fn new(index: usize, body: &Manifold, position: DVec3) -> Self {
+        let bounds = body.bounding_box();
+        let min = DVec3::new(bounds.min.x, bounds.min.y, bounds.min.z);
+        let max = DVec3::new(bounds.max.x, bounds.max.y, bounds.max.z);
+        let mesh = body.get_mesh_gl64(-1);
+        let point = |index: u64| DVec3::from_array(mesh.get_vert_pos(index as usize));
+        let mut facets = Vec::with_capacity(mesh.num_tri());
+        let mut adjacency = HashMap::new();
+        // A 30-degree crease keeps genuine corners while suppressing tessellation seams.
+        const CREASE_COSINE: f64 = 0.866_025_403_784_438_6;
+        for index in 0..mesh.num_tri() {
+            let indices = mesh.get_tri_verts(index);
+            let [a, b, c] = indices.map(point);
+            facets.push([a, b, c]);
+            let normal = (b - a).cross(c - a).normalize_or_zero();
+            if normal == DVec3::ZERO {
+                continue;
+            }
+            for [mut a, mut b] in [
+                [indices[0], indices[1]],
+                [indices[1], indices[2]],
+                [indices[2], indices[0]],
+            ] {
+                if a > b {
+                    std::mem::swap(&mut a, &mut b);
+                }
+                adjacency
+                    .entry([a, b])
+                    .and_modify(|edge| {
+                        if let Edge::Boundary(first) = *edge {
+                            *edge = if first.dot(normal) < CREASE_COSINE {
+                                Edge::Crease
+                            } else {
+                                Edge::Smooth
+                            };
+                        }
+                    })
+                    .or_insert(Edge::Boundary(normal));
+            }
+        }
+        let edges = adjacency
+            .into_iter()
+            .filter_map(|(indices, edge)| {
+                (!matches!(edge, Edge::Smooth)).then(|| indices.map(|index| point(index).as_vec3()))
+            })
+            .collect();
         Self {
             index,
-            facets,
+            facets: Arc::new(facets),
+            edges: Arc::new(edges),
             bounds_min: min,
             dimensions: max - min,
             evaluated_at: position,
             position,
             plane_bounds: Cell::new(None),
+            dense: None,
+            linear: DMat3::IDENTITY,
+        }
+    }
+
+    pub fn from_dense(index: usize, source: Arc<Mesh>, object: &Object) -> Self {
+        let (dense, indices) = DenseMesh::new(source);
+        let facets = indices
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .map(|indices| {
+                indices.map(|index| dense_mesh::point(dense.source.vertices[index as usize]))
+            })
+            .collect();
+        let mut mesh = Self {
+            index,
+            facets: Arc::new(facets),
+            edges: Arc::default(),
+            bounds_min: DVec3::ZERO,
+            dimensions: DVec3::ZERO,
+            evaluated_at: DVec3::ZERO,
+            position: DVec3::ZERO,
+            plane_bounds: Cell::new(None),
+            dense: Some(Arc::new(dense)),
+            linear: DMat3::IDENTITY,
+        };
+        mesh.set_dense_pose(index, object);
+        mesh
+    }
+
+    pub fn matches_dense(&self, source: &Arc<Mesh>) -> bool {
+        self.dense
+            .as_ref()
+            .is_some_and(|dense| Arc::ptr_eq(&dense.source, source))
+    }
+
+    pub fn set_dense_pose(&mut self, index: usize, object: &Object) {
+        self.index = index;
+        let linear = object.linear_transform();
+        self.position = DVec3::from_array(object.position);
+        if self.linear == linear && self.dimensions != DVec3::ZERO {
+            return;
+        }
+        self.linear = linear;
+        let (min, max) = self.dense.as_ref().expect("dense mesh").bounds(self.linear);
+        self.evaluated_at = self.position;
+        self.bounds_min = min + self.position;
+        self.dimensions = max - min;
+        self.plane_bounds.set(None);
+    }
+
+    pub fn gpu_transform(&self) -> GpuTransform {
+        if self.dense.is_some() {
+            GpuTransform {
+                model: DMat4::from_mat3_translation(self.linear, self.position)
+                    .as_mat4()
+                    .to_cols_array_2d(),
+                normal: DMat4::from_mat3(self.linear.inverse().transpose())
+                    .as_mat4()
+                    .to_cols_array_2d(),
+            }
+        } else {
+            GpuTransform {
+                model: Mat4::from_translation(self.translation().as_vec3()).to_cols_array_2d(),
+                ..Default::default()
+            }
         }
     }
 
@@ -97,10 +214,17 @@ impl DisplayMesh {
                 let to_local = plane.basis.transpose();
                 let mut min = DVec3::splat(f64::INFINITY);
                 let mut max = DVec3::splat(f64::NEG_INFINITY);
-                for &vertex in self.facets.iter().flatten() {
-                    let point = to_local * (vertex - self.bounds_min);
-                    min = min.min(point);
-                    max = max.max(point);
+                if let Some(dense) = &self.dense {
+                    let origin = to_local * (self.evaluated_at - self.bounds_min);
+                    (min, max) = dense.bounds(to_local * self.linear);
+                    min += origin;
+                    max += origin;
+                } else {
+                    for &vertex in self.facets.iter().flatten() {
+                        let point = to_local * (vertex - self.bounds_min);
+                        min = min.min(point);
+                        max = max.max(point);
+                    }
                 }
                 let bounds = PlaneBounds {
                     basis: plane.basis,
@@ -122,6 +246,12 @@ impl DisplayMesh {
     pub fn clearance(&self, plane: Workplane) -> f64 {
         plane.signed_distance(self.footprint(plane).min)
     }
+}
+
+enum Edge {
+    Boundary(DVec3),
+    Smooth,
+    Crease,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -193,10 +323,10 @@ pub type Meshes = Vec<DisplayMesh>;
 pub struct RenderGeometry {
     vertices: Vec<Vertex>,
     solid_count: u32,
+    face_count: u32,
 }
 
 pub fn vertices(meshes: &Meshes, color: impl Fn(usize) -> [f32; 4]) -> Arc<RenderGeometry> {
-    let light = Vec3::new(-0.45, -0.5, 1.).normalize();
     let mut geometry = RenderGeometry::default();
     for translucent in [false, true] {
         for mesh in meshes {
@@ -204,17 +334,33 @@ pub fn vertices(meshes: &Meshes, color: impl Fn(usize) -> [f32; 4]) -> Arc<Rende
             if (base[3] < 1.) != translucent {
                 continue;
             }
-            for &[a, b, c] in &mesh.facets {
-                let normal = (b - a).cross(c - a).normalize_or_zero().as_vec3();
-                let shade = 0.62 + 0.38 * normal.dot(light).max(0.);
-                let color = [base[0] * shade, base[1] * shade, base[2] * shade, base[3]];
-                geometry.vertices.extend(
-                    [a, b, c].map(|point| Vertex::new(point.as_vec3(), color, mesh.index as u32)),
-                );
+            for &[a, b, c] in mesh.facets.iter() {
+                let normal = (b - a)
+                    .cross(c - a)
+                    .normalize_or_zero()
+                    .as_vec3()
+                    .to_array();
+                geometry.vertices.extend([a, b, c].map(|point| Vertex {
+                    normal,
+                    ..Vertex::new(point.as_vec3(), base, mesh.index as u32)
+                }));
             }
         }
         if !translucent {
             geometry.solid_count = geometry.vertices.len() as u32;
+        }
+    }
+    geometry.face_count = geometry.vertices.len() as u32;
+    for mesh in meshes {
+        let edge_color = if color(mesh.index)[3] < 1. {
+            [0.72, 0.82, 0.87, 0.55]
+        } else {
+            [0.03, 0.09, 0.12, 0.68]
+        };
+        for &edge in mesh.edges.iter() {
+            geometry
+                .vertices
+                .extend(edge.map(|point| Vertex::new(point, edge_color, mesh.index as u32)));
         }
     }
     Arc::new(geometry)
@@ -311,11 +457,6 @@ pub fn ray(matrix: Mat4, rect: egui::Rect, pointer: egui::Pos2) -> (Vec3, Vec3) 
     )
 }
 
-pub fn plane((origin, direction): (Vec3, Vec3), z: f32) -> Option<Vec3> {
-    let t = (z - origin.z) / direction.z;
-    (0.0..2e6).contains(&t).then(|| origin + direction * t)
-}
-
 pub fn snap_vertex_on_plane(
     meshes: &Meshes,
     matrix: Mat4,
@@ -327,8 +468,7 @@ pub fn snap_vertex_on_plane(
     let mut snapped = None;
     for mesh in meshes {
         let translation = mesh.translation();
-        for &vertex in mesh.facets.iter().flatten() {
-            let vertex = vertex + translation;
+        let mut consider = |vertex: DVec3| {
             if plane.signed_distance(vertex).abs() <= 1e-8
                 && let Some(projected) = project(matrix, rect, vertex.as_vec3())
             {
@@ -337,6 +477,15 @@ pub fn snap_vertex_on_plane(
                     distance = distance_sq;
                     snapped = Some(vertex);
                 }
+            }
+        };
+        if let Some(dense) = &mesh.dense {
+            for &vertex in &dense.source.vertices {
+                consider(mesh.position + mesh.linear * dense_mesh::point(vertex));
+            }
+        } else {
+            for &vertex in mesh.facets.iter().flatten() {
+                consider(vertex + translation);
             }
         }
     }
@@ -358,40 +507,62 @@ pub fn pick_surface(meshes: &Meshes, (origin, direction): (Vec3, Vec3)) -> Optio
     let mut nearest = f64::INFINITY;
     let mut hit = None;
     for mesh in meshes {
-        let translation = mesh.translation();
-        let origin = origin - translation;
-        for &[a, b, c] in &mesh.facets {
-            let edge = b - a;
-            let other = c - a;
-            let p = direction.cross(other);
-            let determinant = edge.dot(p);
-            if determinant.abs() < 1e-7 {
-                continue;
-            }
-            let delta = origin - a;
-            let u = delta.dot(p) / determinant;
-            let q = delta.cross(edge);
-            let v = direction.dot(q) / determinant;
-            let t = other.dot(q) / determinant;
-            if u >= 0. && v >= 0. && u + v <= 1. && t >= 0. && t < nearest {
+        if let Some(dense) = &mesh.dense {
+            let inverse = mesh.linear.inverse();
+            if let Some((t, point, normal)) = dense.pick(
+                inverse * (origin - mesh.position),
+                inverse * direction,
+                nearest,
+            ) {
                 nearest = t;
-                let point = a + edge * u + other * v + translation;
-                let normal = edge.cross(other).normalize();
                 hit = Some(SurfaceHit {
                     index: mesh.index,
-                    plane: Workplane::from_face(point, normal),
+                    plane: Workplane::from_face(
+                        mesh.position + mesh.linear * point,
+                        (inverse.transpose() * normal).normalize(),
+                    ),
                 });
+            }
+        } else {
+            let local_origin = origin - mesh.translation();
+            for &triangle in mesh.facets.iter() {
+                if let Some((t, point, normal)) =
+                    triangle_hit(triangle, local_origin, direction, nearest)
+                {
+                    nearest = t;
+                    hit = Some(SurfaceHit {
+                        index: mesh.index,
+                        plane: Workplane::from_face(point + mesh.translation(), normal.normalize()),
+                    });
+                }
             }
         }
     }
     hit
 }
 
+#[derive(Clone, Copy, Pod, Zeroable)]
+#[repr(C)]
+pub struct GpuTransform {
+    pub model: [[f32; 4]; 4],
+    normal: [[f32; 4]; 4],
+}
+
+impl Default for GpuTransform {
+    fn default() -> Self {
+        let identity = Mat4::IDENTITY.to_cols_array_2d();
+        Self {
+            model: identity,
+            normal: identity,
+        }
+    }
+}
+
 pub struct Viewport {
     pub matrix: Mat4,
     pub workplane: Option<Workplane>,
     pub geometry: Arc<RenderGeometry>,
-    pub translations: Arc<Vec<[f32; 4]>>,
+    pub transforms: Arc<Vec<GpuTransform>>,
 }
 
 struct Gpu {
@@ -403,17 +574,18 @@ struct Gpu {
     hole_back: wgpu::RenderPipeline,
     hole_front: wgpu::RenderPipeline,
     lines: wgpu::RenderPipeline,
+    edges: wgpu::RenderPipeline,
     camera: wgpu::Buffer,
-    translations: wgpu::Buffer,
-    previous_translations: Option<Arc<Vec<[f32; 4]>>>,
+    transforms: wgpu::Buffer,
+    previous_transforms: Option<Arc<Vec<GpuTransform>>>,
     layout: wgpu::BindGroupLayout,
     bind: wgpu::BindGroup,
 }
 
-fn translation_buffer(device: &wgpu::Device, entries: usize) -> wgpu::Buffer {
+fn transform_buffer(device: &wgpu::Device, entries: usize) -> wgpu::Buffer {
     device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("Workplane object translations"),
-        size: (entries.max(1).next_power_of_two() * size_of::<[f32; 4]>()) as u64,
+        label: Some("Workplane object transforms"),
+        size: (entries.max(1).next_power_of_two() * size_of::<GpuTransform>()) as u64,
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     })
@@ -423,7 +595,7 @@ fn bind_viewport(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
     camera: &wgpu::Buffer,
-    translations: &wgpu::Buffer,
+    transforms: &wgpu::Buffer,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: None,
@@ -435,7 +607,7 @@ fn bind_viewport(
             },
             wgpu::BindGroupEntry {
                 binding: 1,
-                resource: translations.as_entire_binding(),
+                resource: transforms.as_entire_binding(),
             },
         ],
     })
@@ -450,7 +622,7 @@ pub fn initialize(state: &egui_wgpu::RenderState) {
         usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
-    let translations = translation_buffer(device, 1);
+    let transforms = transform_buffer(device, 1);
     let entry = |binding, ty| wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::VERTEX,
@@ -468,24 +640,24 @@ pub fn initialize(state: &egui_wgpu::RenderState) {
             entry(1, wgpu::BufferBindingType::Storage { read_only: true }),
         ],
     });
-    let bind = bind_viewport(device, &layout, &camera, &translations);
+    let bind = bind_viewport(device, &layout, &camera, &transforms);
     let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: None,
         bind_group_layouts: &[&layout],
         push_constant_ranges: &[],
     });
-    let pipeline = |topology, cull_mode, transparent: bool| {
+    let pipeline = |topology, cull_mode, transparent: bool, vertex_entry| {
         device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("Workplane viewport"),
             layout: Some(&pipeline_layout),
             vertex: wgpu::VertexState {
                 module: &shader,
-                entry_point: Some("vs_main"),
+                entry_point: Some(vertex_entry),
                 compilation_options: Default::default(),
                 buffers: &[wgpu::VertexBufferLayout {
                     array_stride: std::mem::size_of::<Vertex>() as u64,
                     step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x4, 2 => Uint32],
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x4, 2 => Uint32, 3 => Float32x3],
                 }],
             },
             fragment: Some(wgpu::FragmentState {
@@ -522,21 +694,29 @@ pub fn initialize(state: &egui_wgpu::RenderState) {
         workplane: None,
         grid_count,
         mesh: None,
-        faces: pipeline(wgpu::PrimitiveTopology::TriangleList, None, false),
+        faces: pipeline(
+            wgpu::PrimitiveTopology::TriangleList,
+            None,
+            false,
+            "vs_main",
+        ),
         hole_back: pipeline(
             wgpu::PrimitiveTopology::TriangleList,
             Some(wgpu::Face::Front),
             true,
+            "vs_main",
         ),
         hole_front: pipeline(
             wgpu::PrimitiveTopology::TriangleList,
             Some(wgpu::Face::Back),
             true,
+            "vs_main",
         ),
-        lines: pipeline(wgpu::PrimitiveTopology::LineList, None, false),
+        lines: pipeline(wgpu::PrimitiveTopology::LineList, None, false, "vs_main"),
+        edges: pipeline(wgpu::PrimitiveTopology::LineList, None, true, "vs_edge"),
         camera,
-        translations,
-        previous_translations: None,
+        transforms,
+        previous_transforms: None,
         layout,
         bind,
     });
@@ -616,19 +796,19 @@ impl egui_wgpu::CallbackTrait for Viewport {
             ));
         }
         if gpu
-            .previous_translations
+            .previous_transforms
             .as_ref()
-            .is_none_or(|last| !Arc::ptr_eq(last, &self.translations))
+            .is_none_or(|last| !Arc::ptr_eq(last, &self.transforms))
         {
-            let data = bytemuck::cast_slice(&self.translations);
-            if data.len() as u64 > gpu.translations.size() {
-                gpu.translations = translation_buffer(device, self.translations.len());
-                gpu.bind = bind_viewport(device, &gpu.layout, &gpu.camera, &gpu.translations);
+            let data = bytemuck::cast_slice(&self.transforms);
+            if data.len() as u64 > gpu.transforms.size() {
+                gpu.transforms = transform_buffer(device, self.transforms.len());
+                gpu.bind = bind_viewport(device, &gpu.layout, &gpu.camera, &gpu.transforms);
             }
             if !data.is_empty() {
-                queue.write_buffer(&gpu.translations, 0, data);
+                queue.write_buffer(&gpu.transforms, 0, data);
             }
-            gpu.previous_translations = Some(Arc::clone(&self.translations));
+            gpu.previous_transforms = Some(Arc::clone(&self.transforms));
         }
         Vec::new()
     }
@@ -647,17 +827,22 @@ impl egui_wgpu::CallbackTrait for Viewport {
         if let Some((geometry, buffer)) = &gpu.mesh {
             pass.set_vertex_buffer(0, buffer.slice(..));
             let solid_end = geometry.solid_count;
+            let face_end = geometry.face_count;
             let end = geometry.vertices.len() as u32;
             if solid_end > 0 {
                 pass.set_pipeline(&gpu.faces);
                 pass.draw(0..solid_end, 0..1);
             }
-            if solid_end < end {
+            if solid_end < face_end {
                 // Both sides remain visible, while the opaque depth buffer still hides occluded cutters.
                 for pipeline in [&gpu.hole_back, &gpu.hole_front] {
                     pass.set_pipeline(pipeline);
-                    pass.draw(solid_end..end, 0..1);
+                    pass.draw(solid_end..face_end, 0..1);
                 }
+            }
+            if face_end < end {
+                pass.set_pipeline(&gpu.edges);
+                pass.draw(face_end..end, 0..1);
             }
         }
     }
@@ -666,6 +851,45 @@ impl egui_wgpu::CallbackTrait for Viewport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dense_mesh_picks_original_surface_and_updates_pose_without_rebuilding_preview() {
+        let body = Manifold::cube(manifold_rust::linalg::Vec3::new(4., 8., 3.), false);
+        let mut object = crate::model::mesh_object("Source", body).unwrap();
+        let crate::model::Shape::Mesh(source) = &object.shape else {
+            panic!("expected mesh");
+        };
+        let mut mesh = DisplayMesh::from_dense(0, Arc::clone(source), &object);
+        // Omit all preview faces so this hit can only come from the original mesh.
+        mesh.facets = Arc::default();
+        let preview = Arc::clone(&mesh.facets);
+        object.position = [12., 7., -4.];
+        object.rotation[2] = 90.;
+        mesh.set_dense_pose(0, &object);
+        assert!(Arc::ptr_eq(&preview, &mesh.facets));
+        assert!(mesh.bounds_min().distance(DVec3::new(4., 7., -4.)) < 1e-8);
+        assert!(mesh.dimensions.distance(DVec3::new(8., 4., 3.)) < 1e-8);
+        let hit = pick_surface(&vec![mesh], (Vec3::new(8., 9., 10.), Vec3::NEG_Z)).unwrap();
+        assert_eq!(hit.plane.origin, DVec3::new(8., 9., -1.));
+        assert_eq!(hit.plane.normal(), DVec3::Z);
+    }
+
+    #[test]
+    fn outlines_keep_box_corners_and_cylinder_rims_without_tessellation_edges() {
+        use manifold_rust::linalg::Vec3 as KernelVec;
+
+        let cube = Manifold::cube(KernelVec::new(4., 4., 4.), false);
+        let cube = DisplayMesh::new(0, &cube, DVec3::ZERO);
+        assert_eq!(cube.edges.len(), 12);
+        for &[a, b] in cube.edges.iter() {
+            assert!(((a - b).length() - 4.).abs() < 1e-6);
+        }
+
+        let cylinder = Manifold::cylinder(4., 2., 2., 48);
+        let cylinder = DisplayMesh::new(0, &cylinder, DVec3::ZERO);
+        assert_eq!(cylinder.edges.len(), 96);
+        assert!(cylinder.edges.iter().all(|[a, b]| a.z == b.z));
+    }
 
     #[test]
     fn orbit_crosses_the_workplane_and_stops_before_both_poles() {
