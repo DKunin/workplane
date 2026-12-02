@@ -1,4 +1,4 @@
-Workplane — Third-party notices (macOS and Windows)
+Workplane — Third-party notices / Уведомления о сторонних компонентах (macOS, Windows, iOS)
 
 Libre Baskerville — OFL-1.1 — LibreBaskerville-OFL.txt — https://github.com/impallari/Libre-Baskerville/tree/d20160cfa0ac4c532327f85b3ca4054acf92ed38
 

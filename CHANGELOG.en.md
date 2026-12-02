@@ -1,0 +1,52 @@
+# Changelog
+
+[Русский](CHANGELOG.md) · **English** · [Project README](README.en.md)
+
+## Unreleased
+
+- Added an iPhone dice editor with a touch-controlled 3D viewport, per-face editing, SVG and custom font import, compatible projects, and STL export.
+- Added English and Russian project documentation, dice creation and iPhone guides, and screenshots in both READMEs.
+
+## 0.3.0
+
+- Underlines for 6 and 9 use the same font glyph as the number, including per-face fonts.
+- D10 and D00 auto-numbering points the tops of numbers toward the tips. Added a length modifier for D10/D00 and body and tip length controls for D4 Crystal.
+- Clicking outside live preview with an unapplied draft asks for confirmation.
+- Added D2, D3, D4 variants, D8, D10, D00, D12, rhombic D12, and D16. Auto-numbering uses the PolyDiceGenerator layouts and aligns marks with face edges.
+- Added live preview, per-face font and depth overrides, and customizable dots or underlines for 6 and 9.
+- Added parametric D6 and D20 with batch editing, auto-numbering, text and SVG face marks, and optional edge bumpers.
+- Added a Windows x64 build with Direct3D 12 and Vulkan, Ctrl shortcuts, and a separate custom-font directory.
+- Large STL imports run in the background. Moving and rotating use a cached display mesh. Measurements, face picking, and export retain the original geometry.
+- Added management for custom .ttf and .otf fonts and toolbar buttons for SVG import and STL import and export.
+- Added a font picker to the text creation and editing dialogs. Projects retain the chosen font.
+- Added an editable Text shape with letter height and extrusion depth for relief and engraving.
+- The ring handle and Workplane angle rotate shapes around the active plane normal. Align axes to workplane realigns previously tilted shapes.
+- Thin edge outlines make sharp edges easier to see and hide triangulation across smooth and planar surfaces.
+- Added offline SVG import with extrusion, scale, artwork or page centering, and Solid, Inner Line, and Outer Line modes.
+- Added shape thumbnails and mesh blanks for D4, D6, D8, D10, D12, and D20.
+- The ruler displays offsets to the selected shape's bounds. Height is measured from the active workplane.
+- Translucent Hole objects reveal inner and rear faces.
+- Moving and lifting use cached meshes and update position, keeping groups with holes responsive.
+- Made the app icon background transparent.
+- Added a macOS app icon and packaging script.
+- W, D, and H dimensions can be edited directly in the viewport along the active workplane axes.
+- Added four corner handles that resize width and depth with the opposite corner anchored. Shift scales proportionally around the center.
+- The workplane attaches to faces of any orientation. Placement, Drop, dragging, and the ruler follow its local axes.
+- Edge midpoint handles resize one dimension with the opposite edge anchored. Corner handles use the same axes.
+
+## 0.2.0 — 2026-12-01
+
+- Published the source under the MIT license.
+- Added undoable X/Y edge and center alignment relative to a fixed shape.
+- Added screen-plane panning with Pan mode, two-finger scrolling, Space-drag, and Shift + right-drag.
+- Added temporary workplanes on horizontal faces. New objects and Drop follow the selected plane.
+- Added a workplane ruler with vertex snapping and editable X/Y offsets.
+- Added in-viewport dimensions and a vertical movement handle that displays height above the workplane.
+- Added a separate, base-anchored height handle for shapes, groups, and imported STLs.
+- Allowed orbiting under the workplane and added the Bottom view.
+- Version 1 projects open in the new editor and save in format 2.
+
+## 0.1.0 — 2026-12-01
+
+- Added an offline macOS editor with a workplane, adjustable boxes and cylinders, grouping, and hole subtraction.
+- Added project saving and opening, plus STL import and export.

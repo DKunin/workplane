@@ -322,6 +322,18 @@ impl Die {
             .expect("die has faces")
     }
 
+    #[cfg(target_os = "ios")]
+    pub fn face_outline(&self, index: usize) -> Option<Vec<DVec3>> {
+        let blank = self.blank();
+        let face = blank.faces.get(index)?;
+        Some(
+            face.indices
+                .iter()
+                .map(|&vertex| blank.vertices[vertex] + face.normal * 0.06)
+                .collect(),
+        )
+    }
+
     pub fn solid(&self) -> Result<Manifold> {
         ensure!(
             self.faces.len() == self.kind.face_count(),

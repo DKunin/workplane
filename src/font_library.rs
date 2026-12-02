@@ -28,7 +28,7 @@ impl FontLibrary {
         Self::open(support.join("Workplane").join("fonts.json"))
     }
 
-    fn open(path: PathBuf) -> Result<Self> {
+    pub(crate) fn open(path: PathBuf) -> Result<Self> {
         let fonts: Vec<Arc<CustomFont>> = match File::open(&path) {
             Ok(file) => serde_json::from_reader(BufReader::new(file))
                 .context("Could not read the font library")?,

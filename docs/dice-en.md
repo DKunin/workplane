@@ -1,0 +1,57 @@
+# Create RPG dice in Workplane
+
+[Русская версия](dice-ru.md) · [Project README](../README.en.md)
+
+## 1. Install Workplane
+
+- **macOS on Apple Silicon (M series)** — [download the macOS ZIP](https://github.com/DKunin/workplane/releases/latest/download/Workplane-macOS-arm64.zip), extract it, move **Workplane.app** to **Applications**, and open it. Use ⌘ for shortcuts.
+- **Windows x64** — [download the Windows ZIP](https://github.com/DKunin/workplane/releases/latest/download/Workplane-Windows-x64.zip), extract the whole archive, and open **Workplane.exe**. Keep the two runtime DLLs next to the executable. Workplane uses Direct3D 12 or Vulkan. Use Ctrl for shortcuts.
+- **iPhone (iOS 17 or later)** — [build and install with Xcode](../ios/README.md). The iPhone guide uses touch controls. The steps below describe the desktop interface.
+
+Dice creation, font outlines, and STL export all run locally. The guide uses the English labels shown in the app.
+
+## 2. Make your first numbered die
+
+1. Choose **File → New**. In the right sidebar, scroll to **Editable dice** and click **D6** to add it to the workplane. You can also drag a thumbnail to place it at a specific spot. Choose from **Editable dice** to get face controls. The dice in **Shapes** are fixed mesh blanks.
+2. Select the die and click **Edit die…** in **Selection**. Set **Size** to **16 mm**, **Mark size** to **38%**, and **Mark depth / height** to **0.5 mm** as a starting point. Leave **Edge rounding** at **0 mm** and **Bumpers** off for this first example.
+3. Enable **Live preview**, choose a font under **Font for all text faces**, and click **Auto-number**. A new numbered die uses engraved marks by default. On a D6, opposite faces add to 7.
+4. Click **Apply**. Right-drag the view to inspect different faces, use **Bottom** to see underneath, or click **Fit** to frame the model. Save an editable `.workplane` project using **File → Save** (⌘S / Ctrl+S).
+
+## 3. Choose a shape and its dimensions
+
+| Shape | What to set or expect |
+| --- | --- |
+| D2 | **Size** is the coin diameter. |
+| D3 and tetrahedral D4 | D3 has two mark positions per numbered face. The tetrahedral D4 has three corner marks per face. Use the face dropdown to edit each position. |
+| D4 Crystal, D4 Infinity, D4 Pyramid | **D4 Crystal** has **Body length** and **Point length**. The defaults are 1.4× **Size** for the straight section and 0.4× for each tip. **D4 Infinity** and **D4 Pyramid** have distinct silhouettes. |
+| D6 | **Size** is the edge length. |
+| D8, D12, D12 Rhombic, D20 | **Size** is the distance across opposite faces. D20 opposite faces add to 21. |
+| D10 and D00 | **Size** is the long edge. D10 reads 0–9. D00 is the percentile die (D100), with 00–90 in tens. Raise **Length modifier** to make the die pointier while keeping the long edge fixed. At 16 mm the defaults are 10 for D10 and 0 for D00. |
+| D16 | **Size** is the long edge. |
+
+**Auto-number** uses the PolyDiceGenerator layouts. It replaces existing face content and resets its rotation and position offsets, so run it before adding custom labels or artwork. On D10 and D00, the top of each auto-numbered mark points toward the tip of its face as you change the length modifier. Use **Rotation offset** to rotate it relative to that direction.
+
+To edit several dice at once, Shift-click them and choose **Edit dice…**. The dialog offers common settings and **Auto-number** for the selection. Select one die to edit its faces.
+
+## 4. Customize a face
+
+1. Select one editable die, click **Pick face**, and click the desired surface in the viewport. You can also open **Edit die…** and choose a face or mark position from the dropdown.
+2. Choose **Text** and enter a number or label, **Load SVG…** to use an icon, or **Blank** to clear the mark. Use a simple SVG with filled vector paths. Convert letters and open strokes to outlines before importing.
+3. Choose **Engraved** to cut the mark into the face or **Raised** to add relief. Enable **Face depth / height → Override** to give that mark its own depth or height. For example, start with **0.4 mm** for an engraved icon.
+4. Start with **Face scale** at **100%**. Use **Rotation** or **Rotation offset**, **Horizontal offset**, and **Vertical offset** to fit the artwork. If Workplane reports that a mark crosses an edge, reduce its scale or move it toward the center. Check that thin parts of the artwork remain printable in your slicer.
+5. For a different font on one text face, use **Face font**. **Use die font** restores inheritance. Selecting a font under **Font for all text faces** clears individual overrides. To add a font, open **File → Manage Fonts… → Add font…** and choose a `.ttf` or `.otf` file. Projects retain the fonts already assigned to marks and the geometry from face SVGs.
+
+### Distinguish 6 and 9
+
+Use **6 / 9 marks → Set all…** to apply **Dot**, **Underline**, or **None** to the existing single-digit 6 and 9 marks. On an individual face use **6 / 9 mark** and adjust **6 / 9 mark size**, **X**, and **Y** as needed. An underline comes from the same font as the number. If a custom font lacks an underscore glyph, choose **Dot** or switch fonts.
+
+### Add edge bumpers
+
+Set **Bumpers** to **On** and adjust **Bumper width**. Clear **Bumper around this face** on faces where you want to disable them. A shared edge keeps its bumper as long as either adjacent face has it enabled. Keep **Edge rounding** at **0 mm** to show bumpers. Rounded edges suppress them.
+
+## 5. Preview, save, and export
+
+- **Live preview** updates after a brief pause. If a draft fails to build, the previous preview stays visible and Workplane shows the error. **Apply** commits the edits in one undo step. **Cancel** discards the draft.
+- Clicking outside live preview with unapplied changes offers **Apply changes**, **Discard**, and **Keep editing**. **Apply changes** updates the design. Use **File → Save** separately to write the project to disk.
+- Use **File → Export STL…** or the export button in the top-right toolbar. STL export includes all solid objects in the project, regardless of selection. To export individual dice, keep separate project copies with one die in each before exporting. Arrange dice so they do not intersect when exporting a complete set.
+- Open the STL in a slicer, confirm the scale in millimeters, and inspect the numbers, fine details, and print orientation. Reopen the `.workplane` file in Workplane to revise the design.
