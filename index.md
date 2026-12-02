@@ -12,6 +12,6 @@ Choose from 14 editable tabletop dice presets, including alternate D4 shapes and
 | --- | --- |
 | macOS | [Download the latest Apple Silicon ZIP](https://github.com/DKunin/workplane/releases/latest/download/Workplane-macOS-arm64.zip) |
 | Windows | [Download the latest Windows x64 ZIP](https://github.com/DKunin/workplane/releases/latest/download/Workplane-Windows-x64.zip) |
-| iPhone | [Build from source with Xcode](https://github.com/DKunin/workplane/blob/main/ios/README.md). Requires iOS 17 or later. |
+| iPhone | [Build from source with Xcode](https://dkunin.github.io/workplane/iphone.html). Requires iOS 17 or later. |
 
 [Latest release notes](https://github.com/DKunin/workplane/releases/latest) · [Dice creation guide](https://github.com/DKunin/workplane/blob/main/docs/dice-en.md) · [Source code](https://github.com/DKunin/workplane) · [MIT license](https://github.com/DKunin/workplane/blob/main/LICENSE)

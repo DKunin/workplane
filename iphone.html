@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Build and install Workplane on iPhone</title>
+  <meta name="description" content="Build the free Workplane dice editor on your Mac and install it on an iPhone with Xcode. Requires iOS 17 or later.">
+  <link rel="canonical" href="https://dkunin.github.io/workplane/iphone.html">
+  <link rel="icon" type="image/webp" href="assets/icon.webp">
+  <style>
+    :root { color-scheme: dark; font-family: system-ui, sans-serif; background: #10191c; color: #eef5f3; }
+    body { max-width: 44rem; margin: 0 auto; padding: 2rem 1.25rem 4rem; line-height: 1.65; }
+    a { color: #83e5cf; }
+    h1, h2 { line-height: 1.2; }
+    h1 { margin-top: 2rem; }
+    li + li { margin-top: .75rem; }
+    pre { overflow: auto; padding: 1rem; border: 1px solid #3c5559; border-radius: .5rem; background: #18272b; }
+  </style>
+</head>
+<body>
+  <header><a href="./">Workplane home</a></header>
+  <main>
+    <h1>Build and install Workplane on iPhone</h1>
+    <p>Workplane for iPhone runs on iOS 17 or later. Build it on a Mac with Xcode that supports the iOS version on your device, XcodeGen, and Rust installed through rustup.</p>
+    <h2>1. Generate the Xcode project</h2>
+    <p>Run these commands in Terminal.</p>
+    <pre><code>git clone https://github.com/DKunin/workplane.git
+cd workplane
+rustup target add aarch64-apple-ios
+cd ios
+xcodegen generate
+open Workplane.xcodeproj</code></pre>
+    <h2>2. Install on your iPhone</h2>
+    <ol>
+      <li>Connect your iPhone to your Mac and pair it with Xcode. Enable Developer Mode if prompted.</li>
+      <li>Choose the <strong>Workplane</strong> scheme and select your paired iPhone as the destination.</li>
+      <li>Under <strong>Signing &amp; Capabilities</strong>, select your development team. If Xcode cannot register the default bundle identifier, enter a unique one.</li>
+      <li>Click <strong>Run</strong>. Xcode builds the Rust library, links it with the app, and installs the signed development build on your iPhone.</li>
+    </ol>
+    <h2>Run in the simulator</h2>
+    <p>Install the Rust target with <code>rustup target add aarch64-apple-ios-sim</code> on Apple Silicon or <code>rustup target add x86_64-apple-ios</code> on Intel. Then select an iPhone simulator in Xcode and click <strong>Run</strong>.</p>
+  </main>
+</body>
+</html>

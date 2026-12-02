@@ -9,7 +9,7 @@ Workplane has 14 dice presets, including D4 variants and percentile D00. Editabl
 - [Latest release](https://github.com/DKunin/workplane/releases/latest): Use this release for the current desktop binaries and release notes.
 - [macOS download](https://github.com/DKunin/workplane/releases/latest/download/Workplane-macOS-arm64.zip): ZIP archive for Apple Silicon.
 - [Windows download](https://github.com/DKunin/workplane/releases/latest/download/Workplane-Windows-x64.zip): ZIP archive for Windows x64.
-- [iPhone build and install guide](https://github.com/DKunin/workplane/blob/main/ios/README.md): Build with Xcode for iOS 17 or later. This is a source-build guide.
+- [iPhone build and install guide](https://dkunin.github.io/workplane/iphone.html): Build with Xcode for iOS 17 or later. This is a source-build guide.
 
 ## Source and documentation
 
