@@ -1,0 +1,20 @@
+# Workplane
+
+> Workplane is a free, MIT-licensed, open-source offline 3D editor for making tabletop RPG dice and simple models. It exports STL and saves editable .workplane projects.
+
+Workplane has 14 dice presets, including D4 variants and percentile D00. Editable faces support auto-numbering, text, custom TTF/OTF fonts, and SVG artwork. Project files embed custom fonts in use and imported SVG geometry. The iPhone app uses the same editable project format.
+
+## Get Workplane
+
+- [Latest release](https://github.com/DKunin/workplane/releases/latest): Use this release for the current desktop binaries and release notes.
+- [macOS download](https://github.com/DKunin/workplane/releases/latest/download/Workplane-macOS-arm64.zip): ZIP archive for Apple Silicon.
+- [Windows download](https://github.com/DKunin/workplane/releases/latest/download/Workplane-Windows-x64.zip): ZIP archive for Windows x64.
+- [iPhone build and install guide](https://github.com/DKunin/workplane/blob/main/ios/README.md): Build with Xcode for iOS 17 or later. This is a source-build guide.
+
+## Source and documentation
+
+- [Project home](https://dkunin.github.io/workplane/): Public product summary and platform links.
+- [Landing page Markdown](https://dkunin.github.io/workplane/index.md): Plain-text version of the core product facts.
+- [Dice creation guide](https://github.com/DKunin/workplane/blob/main/docs/dice-en.md): Create, number, customize, and export dice.
+- [Source repository](https://github.com/DKunin/workplane): Source code, issues, and releases.
+- [MIT license](https://github.com/DKunin/workplane/blob/main/LICENSE): License terms for Workplane.
