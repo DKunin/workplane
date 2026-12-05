@@ -1,10 +1,11 @@
 use std::{
     collections::BTreeSet,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, mpsc},
     time::{Duration, Instant},
 };
 
+use anyhow::Context;
 use eframe::{
     egui::{self, Color32, Key, PointerButton, RichText},
     egui_wgpu,
@@ -1301,19 +1302,88 @@ impl Editor {
     }
 
     fn export(&mut self) {
-        if let Some(path) = FileDialog::new()
-            .add_filter("STL mesh", &["stl"])
-            .set_file_name("Model.stl")
-            .save_file()
-        {
-            match model::export(&self.scene, &path) {
-                Ok(()) => self.set_status(format!(
-                    "Exported {}",
-                    path.file_name().unwrap_or_default().to_string_lossy()
-                )),
-                Err(error) => self.fail(error.context("Could not export STL")),
+        let selection: Vec<_> = self.selection.iter().copied().collect();
+        let result = if selection.is_empty() {
+            if !self.scene.objects.iter().any(|object| !object.hole) {
+                self.fail(anyhow::anyhow!("There are no solids to export"));
+                return;
             }
+            let mode = match MessageDialog::new()
+                .set_title("Export STL")
+                .set_description("Export all models as one STL or as separate files?")
+                .set_buttons(MessageButtons::YesNoCancelCustom(
+                    "One STL".into(),
+                    "Separate STLs".into(),
+                    "Cancel".into(),
+                ))
+                .show()
+            {
+                MessageDialogResult::Custom(answer) if answer == "One STL" => {
+                    model::StlExport::Combined
+                }
+                MessageDialogResult::Custom(answer) if answer == "Separate STLs" => {
+                    model::StlExport::Separate
+                }
+                _ => return,
+            };
+            let mut dialog = FileDialog::new().set_title("Choose an STL export folder");
+            if let Ok(directory) = self.stl_export_folder() {
+                dialog = dialog.set_directory(directory);
+            }
+            let Some(directory) = dialog.pick_folder() else {
+                return;
+            };
+            self.export_stl_to(&directory, mode)
+        } else {
+            self.stl_export_folder().and_then(|directory| {
+                if self.path.is_none() {
+                    std::fs::create_dir_all(&directory)?;
+                }
+                self.export_stl_to(&directory, model::StlExport::Selection(&selection))
+            })
+        };
+        match result {
+            Ok(paths) => {
+                let description = if let [path] = paths.as_slice() {
+                    path.display().to_string()
+                } else {
+                    format!(
+                        "{} STL files to {}",
+                        paths.len(),
+                        paths[0].parent().unwrap().display()
+                    )
+                };
+                self.set_status(format!("Exported {description}"));
+            }
+            Err(error) => self.fail(error.context("Could not export STL")),
         }
+    }
+
+    fn stl_export_folder(&self) -> anyhow::Result<PathBuf> {
+        if let Some(path) = &self.path {
+            let parent = path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty());
+            return Ok(parent.unwrap_or_else(|| Path::new(".")).to_path_buf());
+        }
+        std::env::home_dir()
+            .map(|home| home.join("Downloads"))
+            .context("Could not find the Downloads folder")
+    }
+
+    fn export_stl_to(
+        &self,
+        directory: &Path,
+        mode: model::StlExport<'_>,
+    ) -> anyhow::Result<Vec<PathBuf>> {
+        let name = self.path.as_deref().and_then(Path::file_stem);
+        let name = name.map(|name| name.to_string_lossy());
+        model::export_stl(
+            &self.scene,
+            directory,
+            name.as_deref().unwrap_or("Untitled"),
+            mode,
+        )
     }
 
     fn edit_dice(&mut self, face: usize) {
@@ -3153,6 +3223,26 @@ impl eframe::App for Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selected_stl_export_writes_only_the_selection_next_to_the_project() {
+        let directory = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut editor = Editor::new(&ctx, None);
+        editor.path = Some(directory.path().join("Dice set.workplane"));
+        editor.add(Object::new(Shape::Box { size: [10.; 3] }, [0.; 3]));
+        let mut selected = Object::new(Shape::Box { size: [5.; 3] }, [20., 0., 0.]);
+        selected.name = "Small cube".into();
+        editor.add(selected);
+
+        editor.export();
+
+        let stl = directory.path().join("Dice set-Small cube.stl");
+        let solid = model::import(&stl).unwrap().solid().unwrap();
+        assert!((solid.volume() - 125.).abs() < 1e-6);
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+        assert!(!editor.error);
+    }
 
     #[test]
     fn generate_die_blank_uses_the_draft_and_is_undoable() {

@@ -59,7 +59,7 @@ Set **Bumpers** to **On** and adjust **Bumper width**. Clear **Bumper around thi
 
 - **Live preview** updates after a brief pause. If a draft fails to build, the previous preview stays visible and Workplane shows the error. **Apply** commits the edits in one undo step. **Cancel** discards the draft.
 - Clicking outside live preview with unapplied changes offers **Apply changes**, **Discard**, and **Keep editing**. **Apply changes** updates the design. Use **File → Save** separately to write the project to disk.
-- Use **File → Export STL…** or the export button in the top-right toolbar. STL export includes all solid objects in the project, regardless of selection. To export individual dice, keep separate project copies with one die in each before exporting. Arrange dice so they do not intersect when exporting a complete set.
+- Use **File → Export STL…** or the toolbar export button. A selected model exports immediately as `<project>-<model>.stl` beside the project file. An unsaved project uses Downloads and the name `Untitled`. With nothing selected, choose **One STL** (`<project>.stl`) or **Separate STLs** (`<project>-<model>.stl` for each solid), then choose the destination folder. If a filename already exists, the new file gets a numeric suffix.
 - Open the STL in a slicer, confirm the scale in millimeters, and inspect the numbers, fine details, and print orientation. Reopen the `.workplane` file in Workplane to revise the design.
 
 For the same editable project on Mac and iPhone, follow the [handoff instructions](../ios/README.md#continue-a-project-from-your-mac).

@@ -12,7 +12,7 @@ Workplane is an offline 3D editor for macOS and Windows, with a dice editor for 
 2. Drag a thumbnail onto the workplane or click it. **Shapes** contains Box, Cylinder, and mesh blanks for D4, D6, D8, D10, D12, and D20 at their original scale. Click W, D, or H beside the selected shape to enter an exact measurement in millimeters.
 3. To make a through-hole, create a 40 × 30 × 10 mm box at X = 0, Y = 0, Z = 0 and an 8 × 8 × 12 mm cylinder with **Lift Z** = −1. Set the cylinder to **Hole**. Its translucent walls reveal the geometry inside and behind it. Shift-click both shapes, press L, and choose the box as the **Fixed reference**. Click **X Center** and **Y Center**, then press ⌘G.
 4. Save with ⌘S and reopen with ⌘O. To revise a hole, select the group and press ⇧⌘G, edit the cylinder, and group the shapes again. Workplane opens project formats 1–3 and saves format 4, which supports parametric dice. On Windows, use Ctrl in place of ⌘.
-5. The **File** menu and the top-right toolbar contain SVG import and STL import and export. STL import accepts watertight meshes with consistent winding and interprets coordinates in millimeters. During export, a group subtracts its hole objects.
+5. The **File** menu and the top-right toolbar contain SVG import and STL import and export. STL import accepts watertight meshes with consistent winding and interprets coordinates in millimeters. STL export saves the selection directly. Clear the selection to choose one STL for the project or one file per model. During export, a group subtracts its hole objects.
 
 Workplane loads large STLs in the background. The viewport uses a simplified mesh for responsive editing. Picking, measurements, Boolean operations, and exports use the original geometry.
 

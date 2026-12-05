@@ -47,6 +47,12 @@ enum Command {
     Export {
         path: String,
     },
+    ExportStl {
+        path: String,
+        #[serde(rename = "projectName")]
+        project_name: String,
+        separate: bool,
+    },
     Add {
         kind: Kind,
     },
@@ -54,6 +60,7 @@ enum Command {
     Select {
         index: usize,
     },
+    Deselect,
     Face {
         face: usize,
     },
@@ -201,6 +208,23 @@ impl Workshop {
                 model::export(&self.scene, Path::new(&path))?;
                 Ok(self.describe(None, false))
             }
+            Command::ExportStl {
+                path,
+                project_name,
+                separate,
+            } => {
+                let mode = if self.selected.is_some() {
+                    model::StlExport::Selection(self.selected.as_slice())
+                } else if separate {
+                    model::StlExport::Separate
+                } else {
+                    model::StlExport::Combined
+                };
+                let paths = model::export_stl(&self.scene, Path::new(&path), &project_name, mode)?;
+                let mut state = self.describe(None, false);
+                state["exportedPaths"] = json!(paths);
+                Ok(state)
+            }
             Command::Add { kind } => {
                 let mut die = Die::new(kind);
                 die.number_faces();
@@ -227,6 +251,11 @@ impl Workshop {
             }
             Command::Select { index } => {
                 self.select(index)?;
+                Ok(self.describe(None, false))
+            }
+            Command::Deselect => {
+                self.selected = None;
+                self.face = 0;
                 Ok(self.describe(None, false))
             }
             Command::Face { face } => {
@@ -501,6 +530,43 @@ mod tests {
 
     fn command(workshop: &mut Workshop, data: Value) -> Result<Value> {
         workshop.execute(serde_json::from_value(data)?)
+    }
+
+    #[test]
+    fn mobile_stl_export_follows_selection_and_the_unselected_export_mode() -> Result<()> {
+        let mut workshop = Workshop::default();
+        let directory = tempfile::tempdir()?;
+        command(&mut workshop, json!({"op":"add","kind":"D6"}))?;
+        command(&mut workshop, json!({"op":"add","kind":"D8"}))?;
+        let export = |workshop: &mut Workshop, separate| {
+            command(
+                workshop,
+                json!({
+                    "op":"exportStl", "path":directory.path(), "projectName":"Dice set", "separate":separate
+                }),
+            )
+        };
+        let selected = export(&mut workshop, true)?;
+        let path = directory.path().join("Dice set-D8.stl");
+        assert_eq!(selected["exportedPaths"], json!([path]));
+        let body = model::import(&path)?.solid()?;
+        assert!(body.bounding_box().min.x > 0.);
+
+        command(&mut workshop, json!({"op":"deselect"}))?;
+        let combined = export(&mut workshop, false)?;
+        assert_eq!(
+            combined["exportedPaths"],
+            json!([directory.path().join("Dice set.stl")])
+        );
+        let separate = export(&mut workshop, true)?;
+        assert_eq!(
+            separate["exportedPaths"],
+            json!([
+                directory.path().join("Dice set-D6.stl"),
+                directory.path().join("Dice set-D8-2.stl")
+            ])
+        );
+        Ok(())
     }
 
     #[test]

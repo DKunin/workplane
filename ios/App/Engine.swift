@@ -115,6 +115,7 @@ struct WorkshopState: Decodable {
     let replace: Bool
     let outline: [[Float]]?
     let fonts: [FontOption]
+    let exportedPaths: [String]?
 }
 
 struct WorkshopCommand: Encodable {
@@ -125,6 +126,8 @@ struct WorkshopCommand: Encodable {
     var path: String?
     var point: [Double]?
     var preview: Bool?
+    var projectName: String?
+    var separate: Bool?
 
     let settings: Settings?
 
@@ -139,7 +142,8 @@ struct WorkshopCommand: Encodable {
     }
 
     init(_ op: String, index: Int? = nil, face: Int? = nil, kind: DieKind? = nil,
-         path: String? = nil, point: [Double]? = nil, preview: Bool? = nil, settings: Settings? = nil) {
+         path: String? = nil, point: [Double]? = nil, preview: Bool? = nil,
+         projectName: String? = nil, separate: Bool? = nil, settings: Settings? = nil) {
         self.op = op
         self.index = index
         self.face = face
@@ -147,6 +151,8 @@ struct WorkshopCommand: Encodable {
         self.path = path
         self.point = point
         self.preview = preview
+        self.projectName = projectName
+        self.separate = separate
         self.settings = settings
     }
 }

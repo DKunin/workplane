@@ -5,8 +5,8 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.0"
-    MARKETING_VERSION: "0.3.1"
-    CURRENT_PROJECT_VERSION: "5"
+    MARKETING_VERSION: "0.3.2"
+    CURRENT_PROJECT_VERSION: "6"
     ENABLE_USER_SCRIPT_SANDBOXING: NO
 targets:
   Workplane:
@@ -24,6 +24,8 @@ targets:
     info:
       path: App/Info.plist
       properties:
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
         UTExportedTypeDeclarations:
           - UTTypeIdentifier: com.dkunin.workplane.project
             UTTypeDescription: Workplane Project

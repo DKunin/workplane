@@ -1,7 +1,7 @@
 use std::{
     fs::File,
     io::{BufReader, BufWriter, Cursor, Read, Seek, Write},
-    path::Path,
+    path::{Path, PathBuf},
     sync::Arc,
 };
 
@@ -599,8 +599,140 @@ pub fn import(path: &Path) -> Result<Object> {
     Ok(object)
 }
 
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
 pub fn export(scene: &Scene, path: &Path) -> Result<()> {
-    let solids = scene.objects.iter().filter(|object| !object.hole);
+    let body = export_body(scene.objects.iter().filter(|object| !object.hole))?;
+    atomic_write(path, |writer| write_stl(writer, &body))
+}
+
+pub enum StlExport<'a> {
+    Combined,
+    Separate,
+    Selection(&'a [usize]),
+}
+
+pub fn export_stl(
+    scene: &Scene,
+    directory: &Path,
+    project: &str,
+    mode: StlExport<'_>,
+) -> Result<Vec<PathBuf>> {
+    let project = stl_name(project, "Untitled");
+    let solids = || scene.objects.iter().filter(|object| !object.hole);
+    let jobs: Vec<_> = match mode {
+        StlExport::Combined => vec![(project, solids().collect())],
+        StlExport::Separate => solids()
+            .map(|object| {
+                let name = stl_name(&object.name, "Model");
+                (format!("{project}-{name}"), vec![object])
+            })
+            .collect(),
+        StlExport::Selection(indices) => {
+            let objects = indices
+                .iter()
+                .map(|&index| {
+                    scene
+                        .objects
+                        .get(index)
+                        .context("Selected model no longer exists")
+                })
+                .collect::<Result<Vec<_>>>()?;
+            if let [object] = objects.as_slice() {
+                let name = stl_name(&object.name, "Model");
+                vec![(format!("{project}-{name}"), objects)]
+            } else {
+                let objects = objects.into_iter().filter(|object| !object.hole).collect();
+                vec![(format!("{project}-Selection"), objects)]
+            }
+        }
+    };
+    ensure!(!jobs.is_empty(), "There are no solids to export");
+
+    // Prepare all meshes before creating any of the requested destination files.
+    let staged = jobs
+        .into_iter()
+        .map(|(name, objects)| {
+            let body = export_body(objects).with_context(|| format!("Building {name}.stl"))?;
+            let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
+            let mut writer = BufWriter::new(temporary.as_file_mut());
+            write_stl(&mut writer, &body)?;
+            writer.flush()?;
+            drop(writer);
+            Ok((name, temporary.into_temp_path()))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut exported = Vec::with_capacity(staged.len());
+    for (name, mut temporary) in staged {
+        for number in 1.. {
+            let filename = if number == 1 {
+                format!("{name}.stl")
+            } else {
+                format!("{name}-{number}.stl")
+            };
+            let path = directory.join(filename);
+            match temporary.persist_noclobber(&path) {
+                Ok(_) => {
+                    exported.push(path);
+                    break;
+                }
+                Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    temporary = error.path;
+                }
+                Err(error) => {
+                    return Err(error.error).with_context(|| {
+                        format!(
+                            "Could not write {}. {} STL files exported",
+                            path.display(),
+                            exported.len()
+                        )
+                    });
+                }
+            }
+        }
+    }
+    Ok(exported)
+}
+
+fn stl_name(name: &str, fallback: &str) -> String {
+    let mut safe = String::new();
+    for character in name.trim_matches([' ', '.']).chars() {
+        let character = if character.is_control() || "<>:\"/\\|?*".contains(character) {
+            '-'
+        } else {
+            character
+        };
+        if safe.len() + character.len_utf8() > 120 {
+            break;
+        }
+        safe.push(character);
+    }
+    let safe = safe.trim_end_matches([' ', '.']);
+    if safe.is_empty() {
+        return fallback.into();
+    }
+    // Windows reserves device names even for files that have an extension.
+    let stem = safe
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_uppercase();
+    let port = stem
+        .strip_prefix("COM")
+        .or_else(|| stem.strip_prefix("LPT"));
+    if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || port.is_some_and(|number| {
+            matches!(
+                number,
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+            )
+        })
+    {
+        return format!("_{safe}");
+    }
+    safe.into()
+}
+
+fn export_body<'a>(solids: impl IntoIterator<Item = &'a Object>) -> Result<Manifold> {
     let mut merged = None::<Manifold>;
     for object in solids {
         let solid = object.solid()?;
@@ -609,8 +741,11 @@ pub fn export(scene: &Scene, path: &Path) -> Result<()> {
             None => solid,
         });
     }
-    let body = merged.context("There are no solids to export")?;
-    let facets: Vec<_> = triangles(&body)
+    merged.context("There are no solids to export")
+}
+
+fn write_stl(writer: &mut impl Write, body: &Manifold) -> Result<()> {
+    let facets: Vec<_> = triangles(body)
         .map(|vertices| {
             let vertices = vertices.map(|vertex| vertex.as_vec3());
             let normal = (vertices[1] - vertices[0])
@@ -622,10 +757,8 @@ pub fn export(scene: &Scene, path: &Path) -> Result<()> {
             }
         })
         .collect();
-    atomic_write(path, |writer| {
-        stl_io::write_stl(writer, facets.iter())?;
-        Ok(())
-    })
+    stl_io::write_stl(writer, facets.iter())?;
+    Ok(())
 }
 
 #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
@@ -743,6 +876,59 @@ fn atomic_write_checked<T>(
 mod tests {
     use super::*;
     use std::f64::consts::TAU;
+
+    #[test]
+    fn stl_exports_union_or_each_model_under_project_names_without_replacing_files() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let box_at = |x| Object::new(Shape::Box { size: [10.; 3] }, [x, 0., 0.]);
+        let mut first = box_at(0.);
+        first.name = "D6/D8".into();
+        let mut second = box_at(5.);
+        second.name = first.name.clone();
+        let mut hole = box_at(40.);
+        hole.hole = true;
+        let scene = Scene {
+            objects: vec![first, second, hole],
+            ..Scene::default()
+        };
+        let folder = directory.path();
+        let combined = export_stl(&scene, folder, "Dice set.v2", StlExport::Combined)?;
+        assert_eq!(combined, [folder.join("Dice set.v2.stl")]);
+        assert!((import(&combined[0])?.solid()?.volume() - 1500.).abs() < 1e-6);
+
+        let existing = folder.join("Dice set.v2-D6-D8.stl");
+        std::fs::write(&existing, b"keep")?;
+        let files = export_stl(&scene, folder, "Dice set.v2", StlExport::Separate)?;
+        assert_eq!(
+            files,
+            [
+                folder.join("Dice set.v2-D6-D8-2.stl"),
+                folder.join("Dice set.v2-D6-D8-3.stl")
+            ]
+        );
+        assert_eq!(std::fs::read(existing)?, b"keep");
+        for (index, path) in files.iter().enumerate() {
+            let body = import(path)?.solid()?;
+            assert!((body.volume() - 1000.).abs() < 1e-6);
+            assert!((body.bounding_box().min.x - (index as f64 * 5. - 5.)).abs() < 1e-6);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn separate_stl_export_writes_no_files_when_a_model_cannot_build() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let scene = Scene {
+            objects: vec![
+                Object::new(Shape::Box { size: [10.; 3] }, [0.; 3]),
+                Object::new(Shape::Box { size: [0.; 3] }, [0.; 3]),
+            ],
+            ..Scene::default()
+        };
+        assert!(export_stl(&scene, directory.path(), "Sample", StlExport::Separate).is_err());
+        assert_eq!(std::fs::read_dir(directory.path())?.count(), 0);
+        Ok(())
+    }
 
     #[test]
     fn versioned_save_does_not_replace_a_project_edited_on_another_device() -> Result<()> {

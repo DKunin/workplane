@@ -2,6 +2,10 @@
 
 [Русский](CHANGELOG.md) · **English** · [Project README](README.en.md)
 
+## 0.3.2 — 2026-12-05
+
+- STL export saves selected models directly. With nothing selected, export the workplane as one STL named after the project or as separate files named after the project and each model.
+
 ## 0.3.1 — 2026-12-05
 
 - **Generate Blank** creates a fitted, unmarked copy from the die settings on desktop and iPhone.

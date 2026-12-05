@@ -195,13 +195,29 @@ final class WorkshopModel {
         _ = await send(WorkshopCommand("importFont", path: url.path))
     }
 
-    func output(stl: Bool) async -> URL? {
+    func projectCopy() async -> URL? {
         let folder = files.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         do {
             try files.createDirectory(at: folder, withIntermediateDirectories: true)
-            let url = folder.appendingPathComponent(name).appendingPathExtension(stl ? "stl" : "workplane")
-            guard await send(WorkshopCommand(stl ? "export" : "save", path: url.path)) else { return nil }
+            let url = folder.appendingPathComponent(name).appendingPathExtension("workplane")
+            guard await send(WorkshopCommand("save", path: url.path)) else { return nil }
             return url
+        } catch {
+            self.error = error.localizedDescription
+            return nil
+        }
+    }
+
+    func exportSTL(separate: Bool) async -> [URL]? {
+        guard !busy else { return nil }
+        do {
+            let documents = try files.url(for: .documentDirectory, in: .userDomainMask,
+                                          appropriateFor: nil, create: true)
+            let folder = documents.appendingPathComponent("Exports", isDirectory: true)
+            try files.createDirectory(at: folder, withIntermediateDirectories: true)
+            let command = WorkshopCommand("exportStl", path: folder.path, projectName: name, separate: separate)
+            guard await send(command) else { return nil }
+            return state?.exportedPaths?.map { URL(fileURLWithPath: $0) }
         } catch {
             self.error = error.localizedDescription
             return nil

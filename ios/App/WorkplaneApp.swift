@@ -28,6 +28,8 @@ struct WorkshopView: View {
     @State private var confirmReplace = false
     @State private var projectFile: ProjectFile?
     @State private var showExporter = false
+    @State private var chooseSTLMode = false
+    @State private var exportedSTLs: [URL] = []
     @State private var showNew = false
     @State private var showDelete = false
     @State private var showNumber = false
@@ -35,7 +37,7 @@ struct WorkshopView: View {
     @State private var confirmFace = false
 
     enum Sheet: Identifiable {
-        case palette, die, share(URL)
+        case palette, die, share([URL])
         var id: String {
             switch self {
             case .palette: "palette"
@@ -61,6 +63,21 @@ struct WorkshopView: View {
     var body: some View {
         VStack(spacing: 0) {
             toolbar
+            if !exportedSTLs.isEmpty {
+                HStack {
+                    Text("STL saved in Workplane › Exports").font(.footnote)
+                    Spacer()
+                    Button("Share") { sheet = .share(exportedSTLs) }
+                    Button {
+                        exportedSTLs = []
+                    } label: {
+                        Image(systemName: "xmark")
+                    }.accessibilityLabel("Dismiss export status")
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(panel)
+            }
             GeometryReader { area in
                 VStack(spacing: 0) {
                     ZStack(alignment: .bottomTrailing) {
@@ -144,8 +161,8 @@ struct WorkshopView: View {
                         Text(model.error ?? "")
                     }
                 }
-            case .share(let url):
-                ShareSheet(url: url).ignoresSafeArea()
+            case .share(let urls):
+                ShareSheet(urls: urls).ignoresSafeArea()
             }
         }
         .sheet(isPresented: $showProjectPicker) {
@@ -186,6 +203,11 @@ struct WorkshopView: View {
             Button("Keep editing", role: .cancel) {}
         } message: {
             Text("Save the current project or use Save As before replacing your local changes.")
+        }
+        .confirmationDialog("Export all models", isPresented: $chooseSTLMode, titleVisibility: .visible) {
+            Button("One STL") { exportSTL(separate: false) }
+            Button("Separate STLs") { exportSTL(separate: true) }
+            Button("Cancel", role: .cancel) {}
         }
         .confirmationDialog("Start a new project?", isPresented: $showNew, titleVisibility: .visible) {
             Button("New project", role: .destructive) {
@@ -250,11 +272,12 @@ struct WorkshopView: View {
             Spacer()
 
             Button {
-                Task { if let url = await model.output(stl: true) { sheet = .share(url) } }
+                if model.selected == nil { chooseSTLMode = true }
+                else { exportSTL(separate: false) }
             } label: {
-                Image(systemName: "square.and.arrow.up").frame(width: 44, height: 44)
+                Image(systemName: "square.and.arrow.down").frame(width: 44, height: 44)
             }
-            .accessibilityLabel("Share STL")
+            .accessibilityLabel("Export STL")
             .disabled(model.meshes.isEmpty)
         }
         .font(.title3)
@@ -271,6 +294,11 @@ struct WorkshopView: View {
 
             if let state = model.state, !state.objects.isEmpty {
                 Menu {
+                    if state.selected != nil {
+                        Button("Deselect model") {
+                            Task { await model.send(WorkshopCommand("deselect")) }
+                        }
+                    }
                     ForEach(Array(state.objects.enumerated()), id: \.offset) { index, name in
                         Button("\(name) · \(index + 1)") {
                             Task { _ = await model.send(WorkshopCommand("select", index: index)) }
@@ -335,12 +363,18 @@ struct WorkshopView: View {
 
     private func exportProjectCopy() {
         Task {
-            if let url = await model.output(stl: false) {
+            if let url = await model.projectCopy() {
                 do {
                     projectFile = try ProjectFile(contents: Data(contentsOf: url, options: .mappedIfSafe))
                     showExporter = true
                 } catch { model.error = error.localizedDescription }
             }
+        }
+    }
+
+    private func exportSTL(separate: Bool) {
+        Task {
+            if let urls = await model.exportSTL(separate: separate) { exportedSTLs = urls }
         }
     }
 
@@ -582,9 +616,9 @@ private struct NumberRow: View {
 }
 
 private struct ShareSheet: UIViewControllerRepresentable {
-    let url: URL
+    let urls: [URL]
     func makeUIViewController(context: Context) -> UIActivityViewController {
-        UIActivityViewController(activityItems: [url], applicationActivities: nil)
+        UIActivityViewController(activityItems: urls, applicationActivities: nil)
     }
     func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
 }

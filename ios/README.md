@@ -29,7 +29,7 @@ For a simulator, choose an iPhone destination in Xcode. Apple Silicon uses the s
 2. Tap a face to open the inspector. Use **Text**, **SVG**, or **Blank** and adjust font, depth, relief, orientation, or placement. **Live preview** updates the model as you edit. Tap **Done** to apply the draft. The editor asks before leaving a modified draft. Loading SVG artwork applies it to the current face.
 3. Use **Die actions → Die settings…** to adjust the size, edge rounding, bumpers, font, or position. **Generate Blank** adds a separate unmarked solid sized to clear the die's engravings. **Auto-number** in the die actions menu replaces face artwork with the preset layout.
 4. Tap the folder icon, then **Add font…**, and select a single `.ttf` or `.otf` file from Files. The font appears in both the die and face pickers. Projects embed the fonts used by their marks.
-5. The folder menu opens and saves editable `.workplane` projects. The app also restores the last working project on launch. Tap **Share STL** to export the scene and save it to Files or send it to another app.
+5. The folder menu opens and saves editable `.workplane` projects. **Export STL** saves the selected model immediately. To export all solids, choose **Deselect model** in the object menu, then choose **One STL** or **Separate STLs** when exporting. Find the results in **Files → On My iPhone → Workplane → Exports**, or tap **Share** after exporting.
 
 Other desktop shapes and groups in compatible projects can be displayed and exported on iPhone. Use the desktop editor to create or modify those shapes and Boolean groups. [Detailed dice guide](../docs/dice-en.md)
 
