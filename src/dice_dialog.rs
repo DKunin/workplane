@@ -666,6 +666,23 @@ fn draw_face_preview(ui: &mut egui::Ui, preview: &FacePreview, offset: Option<DV
     painter.add(egui::Shape::mesh(mesh));
 }
 
+fn svg_scale_slider(scale: &mut f64) -> egui::Slider<'_> {
+    egui::Slider::new(scale, 10. ..=200.)
+        .clamping(egui::SliderClamping::Never)
+        // The slider track handles dragging. The number beside it is for typing.
+        .drag_value_speed(0.)
+        .max_decimals(3)
+        .custom_parser(|text| {
+            text.trim()
+                .trim_end_matches('%')
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|value| value.is_finite() && *value >= 10.)
+        })
+        .suffix(" %")
+}
+
 fn face_fields(
     ui: &mut egui::Ui,
     face: &mut FaceSettings,
@@ -794,28 +811,32 @@ fn face_fields(
                 }
             }
             if has_primary {
-                for (label, value, range, suffix) in [
-                    ("Face scale", &mut face.scale, 10. ..=200., " %"),
-                    (
-                        if face.align_to_tip {
-                            "Rotation offset"
-                        } else {
-                            "Rotation"
-                        },
-                        &mut face.degrees,
-                        -180. ..=180.,
-                        "°",
-                    ),
-                ] {
-                    ui.label(label);
-                    ui.add(
-                        egui::DragValue::new(value)
-                            .range(range)
-                            .speed(0.5)
-                            .suffix(suffix),
+                ui.label("Face scale");
+                if matches!(face.mark, Mark::Svg { .. }) {
+                    ui.add(svg_scale_slider(&mut face.scale)).on_hover_text(
+                        "Drag up to 200% or click the number to type a larger value.",
                     );
-                    ui.end_row();
+                } else {
+                    ui.add(
+                        egui::DragValue::new(&mut face.scale)
+                            .range(10. ..=200.)
+                            .speed(0.5)
+                            .suffix(" %"),
+                    );
                 }
+                ui.end_row();
+                ui.label(if face.align_to_tip {
+                    "Rotation offset"
+                } else {
+                    "Rotation"
+                });
+                ui.add(
+                    egui::DragValue::new(&mut face.degrees)
+                        .range(-180. ..=180.)
+                        .speed(0.5)
+                        .suffix("°"),
+                );
+                ui.end_row();
                 for (label, value) in ["Horizontal offset", "Vertical offset"]
                     .into_iter()
                     .zip(&mut face.offset)
@@ -874,6 +895,52 @@ mod tests {
             }
         }
         unreachable!()
+    }
+
+    #[test]
+    fn svg_scale_accepts_typed_values_above_the_slider_limit() {
+        let ctx = egui::Context::default();
+        let mut scale = 100.;
+        let frame = |scale: &mut f64, events| {
+            let mut rect = Rect::NOTHING;
+            let _ = ctx.run(
+                RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        rect = ui.add(svg_scale_slider(scale)).rect;
+                    });
+                },
+            );
+            rect
+        };
+        let click = |pos, pressed| {
+            vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                },
+            ]
+        };
+        let rect = frame(&mut scale, vec![]);
+        let number = rect.right_center() - egui::vec2(12., 0.);
+        frame(&mut scale, click(number, true));
+        frame(&mut scale, click(number, false));
+        frame(&mut scale, vec![Event::Text("250%".into())]);
+        let rect = frame(&mut scale, vec![]);
+        assert_eq!(scale, 250.);
+
+        let start = rect.left_center() + egui::vec2(40., 0.);
+        let beyond = rect.right_center() + egui::vec2(30., 0.);
+        frame(&mut scale, click(start, true));
+        frame(&mut scale, vec![Event::PointerMoved(beyond)]);
+        frame(&mut scale, click(beyond, false));
+        assert_eq!(scale, 200.);
     }
 
     #[test]

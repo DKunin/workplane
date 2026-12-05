@@ -2,6 +2,11 @@
 
 [Русский](CHANGELOG.md) · **English** · [Project README](README.en.md)
 
+## 0.3.3 — 2026-12-05
+
+- Double-click an editable die in the viewport to open its editor at the clicked face.
+- Type an SVG face scale above 200%. The slider still tops out at 200%.
+
 ## 0.3.2 — 2026-12-05
 
 - STL export saves selected models directly. With nothing selected, export the workplane as one STL named after the project or as separate files named after the project and each model.

@@ -1418,17 +1418,22 @@ impl Editor {
 
     fn pick_die_face(&mut self, ray: (Vec3, Vec3)) {
         let Some(index) = self.single() else { return };
-        let Shape::Die(die) = &self.scene.objects[index].shape else {
-            return;
-        };
         if let Some(hit) =
             viewport::pick_surface(&self.meshes, ray).filter(|hit| hit.index == index)
+            && let Some(face) = self.die_face_at(&hit)
         {
-            let object = &self.scene.objects[index];
-            let point = object.linear_transform().inverse()
-                * (hit.plane.origin - DVec3::from_array(object.position));
-            self.edit_dice(die.face_at(point));
+            self.edit_dice(face);
         }
+    }
+
+    fn die_face_at(&self, hit: &viewport::SurfaceHit) -> Option<usize> {
+        let object = &self.scene.objects[hit.index];
+        let Shape::Die(die) = &object.shape else {
+            return None;
+        };
+        let point = object.linear_transform().inverse()
+            * (hit.plane.origin - DVec3::from_array(object.position));
+        Some(die.face_at(point))
     }
 
     fn show_dice_dialog(&mut self, ctx: &egui::Context) {
@@ -2467,14 +2472,24 @@ impl Editor {
                 self.pick_ruler(matrix, rect, pointer);
             } else if self.picking_die_face {
                 self.pick_die_face(ray);
-            } else if hovered_handle.is_none() {
-                let picked = viewport::pick(&self.meshes, ray);
-                if self.align_reference.is_some() && !extend {
-                    if let Some(index) = picked.filter(|index| self.selection.contains(index)) {
-                        self.align_reference = Some(index);
+            } else if hovered_handle.is_none() || response.double_clicked() {
+                let surface = viewport::pick_surface(&self.meshes, ray);
+                let picked = surface.as_ref().map(|hit| hit.index);
+                if !extend
+                    && self.align_reference.is_none()
+                    && response.double_clicked()
+                    && let Some(face) = surface.as_ref().and_then(|hit| self.die_face_at(hit))
+                {
+                    self.select(picked, false);
+                    self.edit_dice(face);
+                } else if hovered_handle.is_none() {
+                    if self.align_reference.is_some() && !extend {
+                        if let Some(index) = picked.filter(|index| self.selection.contains(index)) {
+                            self.align_reference = Some(index);
+                        }
+                    } else {
+                        self.select(picked, extend);
                     }
-                } else {
-                    self.select(picked, extend);
                 }
             }
         }
@@ -3223,6 +3238,59 @@ impl eframe::App for Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn viewport_double_click_opens_the_editor_only_for_editable_dice() {
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(850., 600.));
+        for (primitive, should_open) in [
+            (Primitive::EditableDie(DieKind::D6), true),
+            (Primitive::Box, false),
+        ] {
+            let ctx = egui::Context::default();
+            let mut editor = Editor::new(&ctx, None);
+            editor.add(primitive.object([0.; 3]));
+            editor.select(None, false);
+            let mesh = &editor.meshes[0];
+            let center = mesh.min().midpoint(mesh.max());
+            let pointer = viewport::project(editor.camera.matrix(rect), rect, center).unwrap();
+            let mouse = |pressed| egui::Event::PointerButton {
+                pos: pointer,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let frame = |editor: &mut Editor, time, events| {
+                let _ = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(rect),
+                        time: Some(time),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default()
+                            .frame(egui::Frame::NONE)
+                            .show(ctx, |ui| {
+                                editor.viewport(ui);
+                                editor.show_dice_dialog(ctx);
+                            });
+                    },
+                );
+            };
+            frame(&mut editor, 0., vec![]);
+            frame(
+                &mut editor,
+                0.02,
+                vec![egui::Event::PointerMoved(pointer), mouse(true)],
+            );
+            frame(&mut editor, 0.04, vec![mouse(false)]);
+            assert_eq!(editor.single(), Some(0));
+            assert!(editor.dice_dialog.is_none());
+            frame(&mut editor, 0.08, vec![mouse(true)]);
+            frame(&mut editor, 0.1, vec![mouse(false)]);
+            assert_eq!(editor.dice_dialog.is_some(), should_open);
+        }
+    }
 
     #[test]
     fn selected_stl_export_writes_only_the_selection_next_to_the_project() {

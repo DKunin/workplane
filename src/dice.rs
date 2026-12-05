@@ -389,7 +389,7 @@ impl Die {
             error: None,
         };
         let mut add = |face: &Face, settings: &FaceSettings, mesh: &mut Vec<_>| match self
-            .mark_profile(face, settings)
+            .mark_profile(face, settings, &blank.vertices)
         {
             Ok(profile) => {
                 let top = profile.bounding_box().max.z;
@@ -574,9 +574,17 @@ impl Die {
         Ok(body)
     }
 
-    fn mark_profile(&self, face: &Face, settings: &FaceSettings) -> Result<Manifold> {
+    fn mark_profile(
+        &self,
+        face: &Face,
+        settings: &FaceSettings,
+        vertices: &[DVec3],
+    ) -> Result<Manifold> {
         ensure!(
-            (10. ..=200.).contains(&settings.scale) && settings.degrees.is_finite(),
+            settings.scale.is_finite()
+                && settings.scale >= 10.
+                && (settings.scale <= 200. || matches!(settings.mark, Mark::Svg { .. }))
+                && settings.degrees.is_finite(),
             "Invalid face mark size or rotation"
         );
         ensure!(
@@ -600,6 +608,16 @@ impl Die {
             }
             .solid()?,
             Mark::Svg { mesh, .. } => {
+                let max_span = 2.
+                    * face
+                        .indices
+                        .iter()
+                        .map(|&index| vertices[index].distance(face.center))
+                        .fold(0., f64::max);
+                ensure!(
+                    size <= max_span,
+                    "Mark crosses the edge. Reduce its size or offset."
+                );
                 let source = mesh.solid()?;
                 let bounds = source.bounding_box();
                 let min = DVec3::new(bounds.min.x, bounds.min.y, bounds.min.z);
@@ -660,7 +678,7 @@ impl Die {
         settings: &FaceSettings,
         edges: &BTreeSet<[usize; 2]>,
     ) -> Result<Manifold> {
-        let mark = self.mark_profile(face, settings)?;
+        let mark = self.mark_profile(face, settings, &blank.vertices)?;
         let basis = face.basis();
         let rotated = basis * DMat3::from_rotation_z(face.mark_angle(settings).to_radians());
         let center = face.center + basis * DVec2::from_array(settings.offset).extend(0.);
@@ -1443,9 +1461,16 @@ mod tests {
         die.faces[1].degrees = 32.;
         die.faces[1].offset = [0.5, 0.2];
         die.faces[1].raised = true;
+        die.mark_size = 24.;
+        die.faces[1].scale = 250.;
         let detailed = die.solid().unwrap();
         assert!(detailed.volume() > plain.volume());
         assert!((detailed.bounding_box().max.z - die.size - die.depth).abs() < 1e-8);
+        let mut oversized = die.clone();
+        oversized.faces[1].scale = 1e100;
+        assert!(
+            format!("{:#}", oversized.solid().err().unwrap()).contains("Mark crosses the edge")
+        );
         let project = dir.path().join("dice.workplane");
         let stl = dir.path().join("dice.stl");
         let mut scene = Scene::default();

@@ -37,10 +37,10 @@ Select a single die and click **Generate Blank** in its editor to add a separate
 
 ## 4. Customize a face
 
-1. Select one editable die, click **Pick face**, and click the desired surface in the viewport. You can also open **Edit die…** and choose a face or mark position from the dropdown.
+1. Double-click the desired face of an editable die in the viewport to open **Edit die**. You can also select the die and use **Pick face**, or open **Edit die…** and choose a face or mark position from the dropdown.
 2. Choose **Text** and enter a number or label, **Load SVG…** to use an icon, or **Blank** to clear the mark. Use a simple SVG with filled vector paths. Convert letters and open strokes to outlines before importing.
 3. Choose **Engraved** to cut the mark into the face or **Raised** to add relief. Enable **Face depth / height → Override** to give that mark its own depth or height. For example, start with **0.4 mm** for an engraved icon.
-4. Start with **Face scale** at **100%**. Use **Rotation** or **Rotation offset**, **Horizontal offset**, and **Vertical offset** to fit the artwork. If Workplane reports that a mark crosses an edge, reduce its scale or move it toward the center. Check that thin parts of the artwork remain printable in your slicer.
+4. Start with **Face scale** at **100%**. For an SVG, click the value beside the slider to type a scale above **200%**. Use **Rotation** or **Rotation offset**, **Horizontal offset**, and **Vertical offset** to fit the artwork. If Workplane reports that a mark crosses an edge, reduce its scale or move it toward the center. Check that thin parts of the artwork remain printable in your slicer.
 5. For a different font on one text face, use **Face font**. **Use die font** restores inheritance. Selecting a font under **Font for all text faces** clears individual overrides. To add a font, open **File → Manage Fonts… → Add font…** and choose a `.ttf` or `.otf` file. Projects retain the fonts already assigned to marks and the geometry from face SVGs.
 
 ### Place an additional SVG
