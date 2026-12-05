@@ -2,8 +2,11 @@
 
 [Русский](CHANGELOG.md) · **English** · [Project README](README.en.md)
 
-## Unreleased
+## 0.3.1 — 2026-12-05
 
+- **Generate Blank** creates a fitted, unmarked copy from the die settings on desktop and iPhone.
+- The desktop face editor supports a second SVG alongside the primary mark, with independent X and Y offsets and a live face preview.
+- Added in-place save and reload for shared Mac/iPhone projects with embedded SVG and fonts. Saves protect the versions already changed by another device.
 - Added an iPhone dice editor with a touch-controlled 3D viewport, per-face editing, SVG and custom font import, compatible projects, and STL export.
 - Added English and Russian project documentation, dice creation and iPhone guides, and screenshots in both READMEs.
 

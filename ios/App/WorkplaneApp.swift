@@ -23,6 +23,9 @@ struct WorkshopView: View {
     @State private var sheet: Sheet?
     @State private var importKind: ImportKind?
     @State private var showImporter = false
+    @State private var showProjectPicker = false
+    @State private var replaceAction: ProjectAction?
+    @State private var confirmReplace = false
     @State private var projectFile: ProjectFile?
     @State private var showExporter = false
     @State private var showNew = false
@@ -42,12 +45,13 @@ struct WorkshopView: View {
         }
     }
 
+    enum ProjectAction { case open, reload }
+
     enum ImportKind {
-        case project, svg, font
+        case svg, font
 
         var types: [UTType] {
             switch self {
-            case .project: [.workplaneProject, .json]
             case .svg: [.svgArtwork]
             case .font: [.trueTypeFont, .openTypeFont]
             }
@@ -119,38 +123,69 @@ struct WorkshopView: View {
                 palette
             case .die:
                 if let die = model.die {
-                    DieInspector(die: die, fonts: model.state?.fonts ?? []) { draft in
-                        Task {
-                            if await model.send(WorkshopCommand("editDie", settings: .die(draft)), fit: true, persist: true) {
-                                sheet = nil
+                    DieInspector(
+                        die: die,
+                        fonts: model.state?.fonts ?? [],
+                        busy: model.busy,
+                        save: { draft in
+                            Task {
+                                if await model.send(WorkshopCommand("editDie", settings: .die(draft)), fit: true, persist: true) {
+                                    sheet = nil
+                                }
                             }
+                        },
+                        generateBlank: { draft in
+                            await model.send(WorkshopCommand("generateBlank", settings: .die(draft)), fit: true, persist: true)
                         }
+                    )
+                    .alert("Workplane", isPresented: Binding(get: { model.error != nil }, set: { if !$0 { model.error = nil } })) {
+                        Button("OK") { model.error = nil }
+                    } message: {
+                        Text(model.error ?? "")
                     }
                 }
             case .share(let url):
                 ShareSheet(url: url).ignoresSafeArea()
             }
         }
-        .fileImporter(isPresented: $showImporter, allowedContentTypes: importKind?.types ?? ImportKind.project.types) { result in
+        .sheet(isPresented: $showProjectPicker) {
+            SharedProjectPicker(open: { url in
+                showProjectPicker = false
+                Task { await model.openFromFiles(url) }
+            }, cancel: { showProjectPicker = false })
+        }
+        .fileImporter(isPresented: $showImporter, allowedContentTypes: importKind?.types ?? ImportKind.svg.types) { result in
             switch result {
             case .success(let url):
                 let kind = importKind
-                let artwork = kind == .svg
                 Task {
                     if kind == .font {
                         await model.importFont(url)
-                        return
+                    } else if await model.importArtwork(url), let die = model.die {
+                        showFace(die)
                     }
-                    guard await model.read(url, artwork: artwork) else { return }
-                    if artwork, let die = model.die { showFace(die) }
-                    if !artwork { closeFace() }
                 }
             case .failure(let error):
                 model.error = error.localizedDescription
             }
         }
         .fileExporter(isPresented: $showExporter, document: projectFile, contentType: .workplaneProject, defaultFilename: model.name) { result in
-            if case .failure(let error) = result { model.error = error.localizedDescription }
+            switch result {
+            case .success(let url):
+                if let data = projectFile?.contents {
+                    Task { await model.associateSavedCopy(url, data: data) }
+                }
+            case .failure(let error):
+                model.error = error.localizedDescription
+            }
+        }
+        .confirmationDialog("Replace the working project?", isPresented: $confirmReplace, titleVisibility: .visible) {
+            Button("Discard local changes", role: .destructive) {
+                if let action = replaceAction { performProjectAction(action) }
+            }
+            Button("Keep editing", role: .cancel) {}
+        } message: {
+            Text("Save the current project or use Save As before replacing your local changes.")
         }
         .confirmationDialog("Start a new project?", isPresented: $showNew, titleVisibility: .visible) {
             Button("New project", role: .destructive) {
@@ -189,24 +224,29 @@ struct WorkshopView: View {
         HStack {
             Menu {
                 Button("New project", systemImage: "doc.badge.plus") { showNew = true }
-                Button("Open project…", systemImage: "folder") { requestImport(.project) }
+                Button("Open project…", systemImage: "folder") { requestProjectAction(.open) }
                 Button("Add font…", systemImage: "textformat") { requestImport(.font) }
-                Button("Save project…", systemImage: "square.and.arrow.down") {
-                    Task {
-                        if let url = await model.output(stl: false) {
-                            do {
-                                projectFile = try ProjectFile(contents: Data(contentsOf: url))
-                                showExporter = true
-                            } catch { model.error = error.localizedDescription }
-                        }
+                if model.hasSharedProject {
+                    Button("Save project", systemImage: "square.and.arrow.down") {
+                        Task { await model.saveToFiles() }
                     }
+                    Button("Reload project", systemImage: "arrow.clockwise") { requestProjectAction(.reload) }
+                    Button("Save As…", systemImage: "doc.on.doc") { exportProjectCopy() }
+                } else {
+                    Button("Save project…", systemImage: "square.and.arrow.down") { exportProjectCopy() }
                 }
             } label: {
                 Image(systemName: "folder").frame(width: 44, height: 44)
             }.accessibilityLabel("Files")
 
             Spacer()
-            Text("Workplane").font(.headline)
+            VStack(spacing: 1) {
+                Text("Workplane").font(.headline)
+                if model.hasSharedProject || model.hasLocalChanges {
+                    Text(model.name + (model.hasLocalChanges ? " •" : ""))
+                        .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                }
+            }
             Spacer()
 
             Button {
@@ -291,6 +331,33 @@ struct WorkshopView: View {
         }
         .presentationDetents([.medium, .large])
         .disabled(model.busy)
+    }
+
+    private func exportProjectCopy() {
+        Task {
+            if let url = await model.output(stl: false) {
+                do {
+                    projectFile = try ProjectFile(contents: Data(contentsOf: url, options: .mappedIfSafe))
+                    showExporter = true
+                } catch { model.error = error.localizedDescription }
+            }
+        }
+    }
+
+    private func requestProjectAction(_ action: ProjectAction) {
+        if model.hasLocalChanges {
+            replaceAction = action
+            confirmReplace = true
+        } else {
+            performProjectAction(action)
+        }
+    }
+
+    private func performProjectAction(_ action: ProjectAction) {
+        switch action {
+        case .open: showProjectPicker = true
+        case .reload: Task { await model.reloadSharedProject() }
+        }
     }
 
     private func requestImport(_ kind: ImportKind) {
@@ -423,14 +490,20 @@ private struct FaceInspector: View {
 private struct DieInspector: View {
     let die: SelectedDie
     let fonts: [FontOption]
+    let busy: Bool
     let save: (DieDraft) -> Void
+    let generateBlank: (DieDraft) async -> Bool
     @Environment(\.dismiss) private var dismiss
     @State private var draft: DieDraft
+    @State private var blankAdded = false
 
-    init(die: SelectedDie, fonts: [FontOption], save: @escaping (DieDraft) -> Void) {
+    init(die: SelectedDie, fonts: [FontOption], busy: Bool, save: @escaping (DieDraft) -> Void,
+         generateBlank: @escaping (DieDraft) async -> Bool) {
         self.die = die
         self.fonts = fonts
+        self.busy = busy
         self.save = save
+        self.generateBlank = generateBlank
         _draft = State(initialValue: DieDraft(die))
     }
 
@@ -461,6 +534,16 @@ private struct DieInspector: View {
                     NumberRow(title: "X", value: $draft.x, unit: "mm")
                     NumberRow(title: "Y", value: $draft.y, unit: "mm")
                 }
+                Section {
+                    Button("Generate Blank") {
+                        blankAdded = false
+                        Task { blankAdded = await generateBlank(draft) }
+                    }
+                    if blankAdded {
+                        Label("Blank added to the project", systemImage: "checkmark")
+                            .foregroundStyle(.secondary)
+                    }
+                }
             }
             .navigationTitle(die.name)
             .navigationBarTitleDisplayMode(.inline)
@@ -468,6 +551,7 @@ private struct DieInspector: View {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) { Button("Apply") { save(draft) } }
             }
+            .disabled(busy)
         }
     }
 }

@@ -31,6 +31,32 @@ impl Default for Scene {
     }
 }
 
+impl Scene {
+    pub fn fitted_die_blank(&self, index: usize, die: &crate::dice::Die) -> Result<Object> {
+        let mut source = self
+            .objects
+            .get(index)
+            .context("Die no longer exists")?
+            .clone();
+        source.shape = Shape::Die(die.clone());
+        let mut right = source.solid()?.bounding_box().max.x;
+        for (other, object) in self.objects.iter().enumerate() {
+            if other != index || object.shape != source.shape {
+                right = right.max(object.solid()?.bounding_box().max.x);
+            }
+        }
+
+        let name = format!("{} Blank", die.kind.name());
+        let mut blank = mesh_object(&name, die.fitted_blank()?)?;
+        blank.rotation = source.rotation;
+        blank.stretch = source.stretch;
+        let bounds = blank.solid()?.bounding_box();
+        blank.position = [right + 4. - bounds.min.x, source.position[1], -bounds.min.z];
+        blank.solid()?;
+        Ok(blank)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Object {
     pub name: String,
@@ -602,8 +628,13 @@ pub fn export(scene: &Scene, path: &Path) -> Result<()> {
     })
 }
 
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
 pub fn open(path: &Path) -> Result<Scene> {
-    let mut scene: Scene = serde_json::from_reader(BufReader::new(File::open(path)?))?;
+    decode_project(BufReader::new(File::open(path)?))
+}
+
+fn decode_project(reader: impl Read) -> Result<Scene> {
+    let mut scene: Scene = serde_json::from_reader(reader)?;
     ensure!(
         (1..=VERSION).contains(&scene.version),
         "Unsupported Workplane file version"
@@ -615,6 +646,39 @@ pub fn open(path: &Path) -> Result<Scene> {
     Ok(scene)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ProjectRevision(u64);
+
+impl ProjectRevision {
+    fn read(file: &mut File) -> Result<Self> {
+        use std::{collections::hash_map::DefaultHasher, hash::Hasher};
+        let mut hash = DefaultHasher::new();
+        let mut buffer = [0; 16 * 1024];
+        file.rewind()?;
+        loop {
+            let count = file.read(&mut buffer)?;
+            if count == 0 {
+                break;
+            }
+            hash.write(&buffer[..count]);
+        }
+        Ok(Self(hash.finish()))
+    }
+}
+
+pub(crate) fn open_versioned(path: &Path) -> Result<(Scene, ProjectRevision)> {
+    let mut file = File::open(path)?;
+    let revision = ProjectRevision::read(&mut file)?;
+    file.rewind()?;
+    let scene = decode_project(BufReader::new(&mut file))?;
+    ensure!(
+        ProjectRevision::read(&mut file)? == revision,
+        "This project changed while opening. Try opening it again."
+    );
+    Ok((scene, revision))
+}
+
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
 pub fn save(scene: &Scene, path: &Path) -> Result<()> {
     atomic_write(path, |writer| {
         serde_json::to_writer(writer, scene)?;
@@ -622,10 +686,45 @@ pub fn save(scene: &Scene, path: &Path) -> Result<()> {
     })
 }
 
+pub(crate) fn save_versioned(
+    scene: &Scene,
+    path: &Path,
+    expected: Option<ProjectRevision>,
+) -> Result<ProjectRevision> {
+    atomic_write_checked(
+        path,
+        |writer| {
+            serde_json::to_writer(writer, scene)?;
+            Ok(())
+        },
+        |temporary| {
+            let revision = ProjectRevision::read(temporary)?;
+            if let Some(expected) = expected {
+                let actual = File::open(path).and_then(|mut file| {
+                    ProjectRevision::read(&mut file).map_err(std::io::Error::other)
+                });
+                ensure!(
+                    actual.is_ok_and(|actual| actual == expected),
+                    "This project changed in Files or on another device. Reopen it or use Save As to keep your edits in a separate file."
+                );
+            }
+            Ok(revision)
+        },
+    )
+}
+
 pub(crate) fn atomic_write(
     path: &Path,
     write: impl FnOnce(&mut BufWriter<&mut File>) -> Result<()>,
 ) -> Result<()> {
+    atomic_write_checked(path, write, |_| Ok(()))
+}
+
+fn atomic_write_checked<T>(
+    path: &Path,
+    write: impl FnOnce(&mut BufWriter<&mut File>) -> Result<()>,
+    check: impl FnOnce(&mut File) -> Result<T>,
+) -> Result<T> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -635,14 +734,35 @@ pub(crate) fn atomic_write(
     write(&mut writer)?;
     writer.flush()?;
     drop(writer);
+    let result = check(temporary.as_file_mut())?;
     temporary.persist(path)?;
-    Ok(())
+    Ok(result)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::f64::consts::TAU;
+
+    #[test]
+    fn versioned_save_does_not_replace_a_project_edited_on_another_device() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("Shared.workplane");
+        let blank = Scene::default();
+        let before = save_versioned(&blank, &path, None)?;
+        assert!(open_versioned(&path)?.1 == before);
+        let mut external = blank.clone();
+        external.objects.push(through_hole().0);
+        save(&external, &path)?;
+        assert!(save_versioned(&blank, &path, Some(before)).is_err());
+        let (current, actual) = open_versioned(&path)?;
+        assert_eq!(current, external);
+        let after = save_versioned(&blank, &path, Some(actual))?;
+        let (current, actual) = open_versioned(&path)?;
+        assert_eq!(current, blank);
+        assert!(after == actual);
+        Ok(())
+    }
 
     fn through_hole() -> (Object, Object) {
         let block = Object::new(

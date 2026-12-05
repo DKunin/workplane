@@ -2,10 +2,14 @@ use std::{ops::RangeInclusive, sync::Arc};
 
 use anyhow::{Context, Result};
 use eframe::egui;
+use glam::DVec2;
 use rfd::FileDialog;
 
 use crate::{
-    dice::{CRYSTAL_BODY_RANGE, CRYSTAL_POINT_RANGE, Die, FaceSettings, Indicator, Kind, Mark},
+    dice::{
+        AdditionalSvg, CRYSTAL_BODY_RANGE, CRYSTAL_POINT_RANGE, Die, FacePreview, FaceSettings,
+        Indicator, Kind, Mark,
+    },
     lettering::{CustomFont, TextFont},
     model::Shape,
     svg,
@@ -19,6 +23,7 @@ pub struct DiceDialog {
     pub preview: bool,
     pub preview_error: Option<String>,
     error: Option<String>,
+    face_preview: Option<(usize, Die, FacePreview)>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -26,6 +31,7 @@ pub enum Action {
     Stay,
     Cancel,
     Apply,
+    GenerateBlank,
 }
 
 impl DiceDialog {
@@ -38,6 +44,7 @@ impl DiceDialog {
             preview: false,
             preview_error: None,
             error: None,
+            face_preview: None,
         }
     }
 
@@ -54,7 +61,9 @@ impl DiceDialog {
                 .backdrop_color(egui::Color32::TRANSPARENT);
         }
         let response = modal.show(ctx, |ui| {
-            ui.set_width(385.);
+            let side_by_side =
+                !self.confirm_close && self.items.len() == 1 && ctx.screen_rect().width() >= 710.;
+            ui.set_width(if side_by_side { 654. } else { 385. });
             if self.confirm_close {
                 ui.heading("Save die changes?");
                 ui.label("Apply these changes to the design?");
@@ -96,6 +105,9 @@ impl DiceDialog {
                             }
                             self.error = None;
                         }
+                        if single && ui.button("Generate Blank").clicked() {
+                            action = Action::GenerateBlank;
+                        }
                     });
                     if single {
                         ui.separator();
@@ -114,26 +126,29 @@ impl DiceDialog {
                                     ui.selectable_value(&mut self.face, index, label(index));
                                 }
                             });
-                        self.error = face_fields(
-                            ui,
-                            &mut die.faces[self.face],
-                            &die.font,
-                            die.depth,
-                            die.size,
-                            fonts,
-                        )
-                        .err()
-                        .map(|error| format!("{error:#}"))
-                        .or(self.error.take());
-                        let mut bumper = die.faces[self.face].bumper;
-                        if ui
-                            .checkbox(&mut bumper, "Bumper around this face")
-                            .on_hover_text(
-                                "A shared edge stays raised if either adjoining face has a bumper.",
-                            )
-                            .changed()
-                        {
-                            die.set_face_bumper(self.face, bumper);
+                        let before = die.faces[self.face].clone();
+                        let result = if side_by_side {
+                            ui.columns(2, |columns| {
+                                let first = primary_fields(&mut columns[0], die, self.face, fonts);
+                                let second = additional_fields(
+                                    &mut columns[1],
+                                    die,
+                                    self.face,
+                                    &mut self.face_preview,
+                                );
+                                first.and(second)
+                            })
+                        } else {
+                            let first = primary_fields(ui, die, self.face, fonts);
+                            ui.separator();
+                            let second =
+                                additional_fields(ui, die, self.face, &mut self.face_preview);
+                            first.and(second)
+                        };
+                        if let Err(error) = result {
+                            self.error = Some(format!("{error:#}"));
+                        } else if before != die.faces[self.face] {
+                            self.error = None;
                         }
                     }
                 });
@@ -180,6 +195,10 @@ impl DiceDialog {
                 Action::Stay
             }
         }
+    }
+
+    pub fn set_blank_result(&mut self, result: Result<()>) {
+        self.error = result.err().map(|error| format!("{error:#}"));
     }
 
     fn settings(&mut self, ui: &mut egui::Ui, fonts: &[Arc<CustomFont>]) {
@@ -444,6 +463,209 @@ fn font_choices(fonts: &[Arc<CustomFont>], current: Option<&TextFont>) -> Vec<Te
     choices
 }
 
+fn primary_fields(
+    ui: &mut egui::Ui,
+    die: &mut Die,
+    index: usize,
+    fonts: &[Arc<CustomFont>],
+) -> Result<()> {
+    let result = face_fields(
+        ui,
+        &mut die.faces[index],
+        &die.font,
+        die.depth,
+        die.size,
+        fonts,
+    );
+    let mut bumper = die.faces[index].bumper;
+    if ui
+        .checkbox(&mut bumper, "Bumper around this face")
+        .on_hover_text("A shared edge stays raised if either adjoining face has a bumper.")
+        .changed()
+    {
+        die.set_face_bumper(index, bumper);
+    }
+    result
+}
+
+fn load_face_svg() -> Result<Option<AdditionalSvg>> {
+    let Some(path) = FileDialog::new()
+        .add_filter("SVG vector drawing", &["svg"])
+        .pick_file()
+    else {
+        return Ok(None);
+    };
+    let art = svg::Svg::open(&path).context("Could not load face artwork")?;
+    let [width, depth] = art.dimensions(100.);
+    let shape = art.object(&svg::Settings {
+        height: 1.,
+        center_on_art: true,
+        scale_percent: (2500. / width.max(depth)).clamp(0.001, 100_000.),
+        ..Default::default()
+    })?;
+    let Shape::Mesh(mesh) = shape.shape else {
+        anyhow::bail!("Face artwork could not be converted to a mesh");
+    };
+    Ok(Some(AdditionalSvg {
+        name: shape.name,
+        mesh,
+        offset: [0.; 2],
+    }))
+}
+
+fn additional_fields(
+    ui: &mut egui::Ui,
+    die: &mut Die,
+    index: usize,
+    cache: &mut Option<(usize, Die, FacePreview)>,
+) -> Result<()> {
+    ui.heading("Additional SVG");
+    let artwork = &mut die.faces[index].additional_svg;
+    let mut load = false;
+    let mut remove = false;
+    ui.horizontal(|ui| {
+        if let Some(artwork) = artwork {
+            let name = format!("{}.svg", artwork.name);
+            let filename_width = (ui.available_width() - 150.).max(60.);
+            ui.add_sized([filename_width, 0.], egui::Label::new(&name).truncate())
+                .on_hover_text(&name);
+            load = ui.button("Replace…").clicked();
+            remove = ui.button("Remove").clicked();
+        } else {
+            load = ui.button("Load SVG…").clicked();
+        }
+    });
+    let import = if load { load_face_svg() } else { Ok(None) };
+    let imported = matches!(&import, Ok(Some(_)));
+    if remove {
+        *artwork = None;
+    }
+    let result = import.map(|replacement| {
+        if let Some(mut replacement) = replacement {
+            if let Some(previous) = artwork {
+                replacement.offset = previous.offset;
+            }
+            *artwork = Some(replacement);
+        }
+    });
+    if let Some(artwork) = artwork {
+        ui.columns(2, |columns| {
+            for ((column, axis), value) in columns
+                .iter_mut()
+                .zip(["X offset", "Y offset"])
+                .zip(&mut artwork.offset)
+            {
+                column.label(axis);
+                column.add(
+                    egui::DragValue::new(value)
+                        .speed(0.05)
+                        .range(-600. ..=600.)
+                        .suffix(" mm"),
+                );
+            }
+        });
+    }
+    let offset = artwork.as_ref().map(|art| DVec2::from_array(art.offset));
+    ui.label("Face preview");
+    let entering_face = cache.as_ref().is_none_or(|(face, _, _)| *face != index);
+    if cache
+        .as_ref()
+        .is_none_or(|(face, previous, _)| *face != index || previous != die)
+    {
+        *cache = Some((index, die.clone(), die.face_preview(index)));
+    }
+    if let Some((_, _, preview)) = cache {
+        draw_face_preview(ui, preview, offset);
+        let origin = ui.weak("(0, 0) is the face center");
+        if offset.is_some() && (imported || entering_face) {
+            origin.scroll_to_me(Some(egui::Align::BOTTOM));
+        }
+        if let Some(error) = &preview.error {
+            ui.colored_label(egui::Color32::LIGHT_RED, error);
+        }
+    }
+    result
+}
+
+fn draw_face_preview(ui: &mut egui::Ui, preview: &FacePreview, offset: Option<DVec2>) {
+    let (rect, painter) =
+        ui.allocate_painter(egui::vec2(ui.available_width(), 196.), egui::Sense::hover());
+    let visuals = ui.visuals();
+    painter.rect_filled(rect.rect, 5., visuals.extreme_bg_color);
+    let area = rect.rect.shrink2(egui::vec2(23., 20.));
+    let extent = preview
+        .outline
+        .iter()
+        .fold(DVec2::ZERO, |max, p| max.max(p.abs()));
+    let scale = (f64::from(area.width()) / extent.x).min(f64::from(area.height()) / extent.y) * 0.5;
+    let point = |p: DVec2| area.center() + egui::vec2((p.x * scale) as f32, (-p.y * scale) as f32);
+    painter.add(egui::Shape::convex_polygon(
+        preview.outline.iter().copied().map(point).collect(),
+        visuals.faint_bg_color,
+        visuals.widgets.noninteractive.bg_stroke,
+    ));
+    let weak = visuals.weak_text_color();
+    let axis = egui::Stroke::new(0.8_f32, weak);
+    let center = area.center();
+    for (line, tip, label, align) in [
+        (
+            [
+                egui::pos2(area.left(), center.y),
+                egui::pos2(area.right(), center.y),
+            ],
+            egui::pos2(area.right() + 4., center.y),
+            "X",
+            egui::Align2::LEFT_CENTER,
+        ),
+        (
+            [
+                egui::pos2(center.x, area.bottom()),
+                egui::pos2(center.x, area.top()),
+            ],
+            egui::pos2(center.x, area.top() - 3.),
+            "Y",
+            egui::Align2::LEFT_BOTTOM,
+        ),
+    ] {
+        painter.extend(egui::Shape::dashed_line(&line, axis, 3., 4.));
+        painter.text(tip, align, label, egui::FontId::monospace(11.), weak);
+    }
+    let accent = egui::Color32::from_rgb(79, 181, 149);
+    if let Some(offset) = offset.filter(|offset| offset.is_finite())
+        && area.contains(point(offset))
+    {
+        let target = point(offset);
+        let guide = egui::Stroke::new(0.8_f32, accent);
+        for projection in [
+            egui::pos2(center.x, target.y),
+            egui::pos2(target.x, center.y),
+        ] {
+            if projection != target {
+                painter.extend(egui::Shape::dashed_line(
+                    &[projection, target],
+                    guide,
+                    3.,
+                    3.,
+                ));
+            }
+        }
+    }
+    let mut mesh = egui::Mesh::default();
+    for (triangles, color) in [
+        (&preview.primary, visuals.text_color()),
+        (&preview.additional, accent),
+    ] {
+        for triangle in triangles {
+            let first = mesh.vertices.len() as u32;
+            for p in triangle {
+                mesh.colored_vertex(point(*p), color);
+            }
+            mesh.add_triangle(first, first + 1, first + 2);
+        }
+    }
+    painter.add(egui::Shape::mesh(mesh));
+}
+
 fn face_fields(
     ui: &mut egui::Ui,
     face: &mut FaceSettings,
@@ -469,25 +691,11 @@ fn face_fields(
         }
         import = ui.button("Load SVG…").clicked();
     });
-    if import
-        && let Some(path) = FileDialog::new()
-            .add_filter("SVG vector drawing", &["svg"])
-            .pick_file()
-    {
-        let art = svg::Svg::open(&path).context("Could not load face artwork")?;
-        let [width, depth] = art.dimensions(100.);
-        let shape = art.object(&svg::Settings {
-            height: 1.,
-            center_on_art: true,
-            scale_percent: (2500. / width.max(depth)).clamp(0.001, 100_000.),
-            ..Default::default()
-        })?;
-        if let Shape::Mesh(mesh) = shape.shape {
-            face.mark = Mark::Svg {
-                name: shape.name,
-                mesh,
-            };
-        }
+    if import && let Some(art) = load_face_svg()? {
+        face.mark = Mark::Svg {
+            name: art.name,
+            mesh: art.mesh,
+        };
     }
     match &mut face.mark {
         Mark::Text(text) => {
@@ -502,7 +710,8 @@ fn face_fields(
         }
         Mark::Blank => {}
     }
-    if !matches!(face.mark, Mark::Blank) {
+    let has_primary = !matches!(face.mark, Mark::Blank);
+    if has_primary || face.additional_svg.is_some() {
         ui.horizontal(|ui| {
             ui.selectable_value(&mut face.raised, false, "Engraved");
             ui.selectable_value(&mut face.raised, true, "Raised");
@@ -584,40 +793,42 @@ fn face_fields(
                     }
                 }
             }
-            for (label, value, range, suffix) in [
-                ("Face scale", &mut face.scale, 10. ..=200., " %"),
-                (
-                    if face.align_to_tip {
-                        "Rotation offset"
-                    } else {
-                        "Rotation"
-                    },
-                    &mut face.degrees,
-                    -180. ..=180.,
-                    "°",
-                ),
-            ] {
-                ui.label(label);
-                ui.add(
-                    egui::DragValue::new(value)
-                        .range(range)
-                        .speed(0.5)
-                        .suffix(suffix),
-                );
-                ui.end_row();
-            }
-            for (label, value) in ["Horizontal offset", "Vertical offset"]
-                .into_iter()
-                .zip(&mut face.offset)
-            {
-                ui.label(label);
-                ui.add(
-                    egui::DragValue::new(value)
-                        .range(-150. ..=150.)
-                        .speed(0.05)
-                        .suffix(" mm"),
-                );
-                ui.end_row();
+            if has_primary {
+                for (label, value, range, suffix) in [
+                    ("Face scale", &mut face.scale, 10. ..=200., " %"),
+                    (
+                        if face.align_to_tip {
+                            "Rotation offset"
+                        } else {
+                            "Rotation"
+                        },
+                        &mut face.degrees,
+                        -180. ..=180.,
+                        "°",
+                    ),
+                ] {
+                    ui.label(label);
+                    ui.add(
+                        egui::DragValue::new(value)
+                            .range(range)
+                            .speed(0.5)
+                            .suffix(suffix),
+                    );
+                    ui.end_row();
+                }
+                for (label, value) in ["Horizontal offset", "Vertical offset"]
+                    .into_iter()
+                    .zip(&mut face.offset)
+                {
+                    ui.label(label);
+                    ui.add(
+                        egui::DragValue::new(value)
+                            .range(-150. ..=150.)
+                            .speed(0.05)
+                            .suffix(" mm"),
+                    );
+                    ui.end_row();
+                }
             }
         });
     }

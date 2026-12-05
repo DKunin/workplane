@@ -56,6 +56,8 @@ Install the iPhone app from source with Xcode and a development signing team. Th
 
 *Workplane running in the iPhone simulator.*
 
+Save the same `.workplane` project in iCloud Drive to continue editing on both devices. The project embeds the custom fonts and SVG geometry it uses. [Mac and iPhone handoff](ios/README.md#continue-a-project-from-your-mac)
+
 ## Desktop controls
 
 | Action | Controls |

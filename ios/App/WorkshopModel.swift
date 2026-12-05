@@ -6,6 +6,15 @@ import Observation
 final class WorkshopModel {
     private let engine = WorkshopEngine()
     private let files = FileManager.default
+    private struct RecoveryInfo: Codable {
+        var project: SharedProject?
+        var edited: Bool
+    }
+
+    private let recoveryKey = "shared-project-recovery"
+    private var project: SharedProject?
+    private var projectURL: URL?
+    private(set) var hasLocalChanges = false
     private var recovery: URL?
     private var committed: [Int: WorkshopMesh] = [:]
     private var previewGeneration = 0
@@ -20,6 +29,7 @@ final class WorkshopModel {
 
     var die: SelectedDie? { state?.die }
     var selected: Int? { state?.selected }
+    var hasSharedProject: Bool { project != nil }
 
     func start() async {
         guard state == nil else { return }
@@ -32,10 +42,22 @@ final class WorkshopModel {
             } catch {
                 self.error = error.localizedDescription
             }
+            if let data = UserDefaults.standard.data(forKey: recoveryKey),
+               let info = try? JSONDecoder().decode(RecoveryInfo.self, from: data) {
+                project = info.project
+                hasLocalChanges = info.edited
+                if let project { name = project.name }
+            }
+            if let project, !hasLocalChanges, let url = try? project.resolve(),
+               (try? await openProject(url)) != nil {
+                return
+            }
             if let recovery, files.fileExists(atPath: recovery.path) {
                 try await perform(WorkshopCommand("open", path: recovery.path), fit: true)
             } else {
                 try await perform(WorkshopCommand("add", kind: .D20), fit: true, persist: true)
+                hasLocalChanges = false
+                rememberProject()
             }
         } catch {
             self.error = error.localizedDescription
@@ -59,8 +81,10 @@ final class WorkshopModel {
         defer { busy = false }
         adopt(try await engine.run(command))
         if fit { fitRequest += 1 }
-        if persist, let recovery {
-            _ = try await engine.run(WorkshopCommand("save", path: recovery.path))
+        if persist {
+            hasLocalChanges = true
+            rememberProject()
+            try await saveRecovery()
         }
     }
 
@@ -78,18 +102,91 @@ final class WorkshopModel {
 
     func newProject() async {
         if await send(WorkshopCommand("new"), fit: true, persist: true) {
+            project = nil
+            projectURL = nil
+            hasLocalChanges = false
             name = "Untitled"
+            rememberProject()
+        }
+    }
+
+    private func rememberProject() {
+        let info = RecoveryInfo(project: project, edited: hasLocalChanges)
+        UserDefaults.standard.set(try? JSONEncoder().encode(info), forKey: recoveryKey)
+    }
+
+    private func saveRecovery() async throws {
+        if let recovery { _ = try await engine.run(WorkshopCommand("save", path: recovery.path)) }
+    }
+
+    private func openProject(_ url: URL) async throws {
+        guard !busy else { return }
+        busy = true
+        resetPreview()
+        defer { busy = false }
+        let (opened, link) = try await engine.openSharedProject(url)
+        adopt(opened)
+        project = link
+        projectURL = url
+        name = link.name
+        hasLocalChanges = false
+        fitRequest += 1
+        rememberProject()
+        try await saveRecovery()
+    }
+
+    func openFromFiles(_ url: URL) async {
+        do { try await openProject(url) }
+        catch { self.error = error.localizedDescription }
+    }
+
+    func reloadSharedProject() async {
+        do {
+            guard let project else { throw SharedProjectError.reselect }
+            try await openProject(projectURL ?? project.resolve())
+        } catch { self.error = error.localizedDescription }
+    }
+
+    func saveToFiles() async {
+        guard !busy, let project else { return }
+        busy = true
+        defer { busy = false }
+        do {
+            let url = try projectURL ?? project.resolve()
+            let folder = files.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+            try files.createDirectory(at: folder, withIntermediateDirectories: true)
+            defer { try? files.removeItem(at: folder) }
+            self.project = try await engine.saveSharedProject(project, at: url,
+                scratch: folder.appendingPathComponent("Shared.workplane"))
+            name = self.project?.name ?? name
+            projectURL = url
+            hasLocalChanges = false
+            rememberProject()
+        } catch { self.error = error.localizedDescription }
+    }
+
+    func associateSavedCopy(_ url: URL, data: Data) async {
+        guard !busy else { return }
+        busy = true
+        defer { busy = false }
+        do {
+            let link = try await engine.linkSavedProject(url, data: data)
+            project = link
+            projectURL = url
+            name = link.name
+            hasLocalChanges = false
+            rememberProject()
+        } catch {
+            // The exporter already wrote a copy. Keep the existing association if it cannot be reopened.
+            self.error = "The copy was saved. Open it from Files to continue editing it in place."
         }
     }
 
     @discardableResult
-    func read(_ url: URL, artwork: Bool) async -> Bool {
+    func importArtwork(_ url: URL) async -> Bool {
         let accessible = url.startAccessingSecurityScopedResource()
         defer { if accessible { url.stopAccessingSecurityScopedResource() } }
-        let action = artwork ? "importSvg" : "open"
-        let opened = await send(WorkshopCommand(action, path: url.path), fit: !artwork, persist: true)
-        if opened && !artwork { name = url.deletingPathExtension().lastPathComponent }
-        return opened
+        return await send(WorkshopCommand("importSvg", path: url.path), persist: true)
     }
 
     func importFont(_ url: URL) async {

@@ -65,6 +65,9 @@ enum Command {
     EditDie {
         settings: DieSettings,
     },
+    GenerateBlank {
+        settings: DieSettings,
+    },
     EditFace {
         settings: FaceSettings,
         preview: bool,
@@ -89,6 +92,23 @@ struct DieSettings {
     font: Option<String>,
     x: f64,
     y: f64,
+}
+
+impl DieSettings {
+    fn apply_to(&self, die: &mut Die, font: Option<TextFont>) {
+        die.size = self.size;
+        die.rounding = self.rounding;
+        die.depth = self.depth;
+        die.mark_size = self.mark_size;
+        die.bumpers = self.bumpers;
+        die.bumper_width = self.bumper_width;
+        die.length_modifier = self.length_modifier;
+        die.crystal_body_length = self.body_length;
+        die.crystal_point_length = self.point_length;
+        if let Some(font) = font {
+            die.set_font(font);
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -229,30 +249,8 @@ impl Workshop {
                 die.number_faces();
                 Ok(())
             }),
-            Command::EditDie { settings } => {
-                let font = settings
-                    .font
-                    .as_deref()
-                    .map(|key| self.resolve_font(key))
-                    .transpose()?;
-                self.edit(false, |object, die| {
-                    die.size = settings.size;
-                    die.rounding = settings.rounding;
-                    die.depth = settings.depth;
-                    die.mark_size = settings.mark_size;
-                    die.bumpers = settings.bumpers;
-                    die.bumper_width = settings.bumper_width;
-                    die.length_modifier = settings.length_modifier;
-                    die.crystal_body_length = settings.body_length;
-                    die.crystal_point_length = settings.point_length;
-                    if let Some(font) = font {
-                        die.set_font(font);
-                    }
-                    object.position[0] = settings.x;
-                    object.position[1] = settings.y;
-                    Ok(())
-                })
-            }
+            Command::EditDie { settings } => self.edit_die(settings, false),
+            Command::GenerateBlank { settings } => self.edit_die(settings, true),
             Command::EditFace { settings, preview } => {
                 let font = settings
                     .font
@@ -305,6 +303,31 @@ impl Workshop {
                 })
             }
         }
+    }
+
+    fn edit_die(&mut self, settings: DieSettings, generate_blank: bool) -> Result<Value> {
+        let font = settings
+            .font
+            .as_deref()
+            .map(|key| self.resolve_font(key))
+            .transpose()?;
+        if generate_blank {
+            let mut die = self
+                .current_die()
+                .context("Select an editable die")?
+                .clone();
+            settings.apply_to(&mut die, font);
+            let blank = self.scene.fitted_die_blank(self.selected.unwrap(), &die)?;
+            let mesh = mesh_for(&blank, self.scene.objects.len())?;
+            self.scene.objects.push(blank);
+            return Ok(self.describe(Some(vec![mesh]), false));
+        }
+        self.edit(false, |object, die| {
+            settings.apply_to(die, font);
+            object.position[0] = settings.x;
+            object.position[1] = settings.y;
+            Ok(())
+        })
     }
 
     fn current_die(&self) -> Option<&Die> {
@@ -481,6 +504,40 @@ mod tests {
     }
 
     #[test]
+    fn mobile_generates_a_separate_blank_using_the_draft_depth() {
+        let mut workshop = Workshop::default();
+        let before = command(&mut workshop, json!({"op":"add","kind":"D6"})).unwrap();
+        let mut draft = before["die"].clone();
+        draft["size"] = json!(16.);
+        draft["depth"] = json!(1.);
+        let generated = command(
+            &mut workshop,
+            json!({"op":"generateBlank","settings":draft}),
+        )
+        .unwrap();
+        assert_eq!(generated["selected"], before["selected"]);
+        assert_eq!(generated["die"], before["die"]);
+        assert_eq!(generated["objects"], json!(["D6", "D6 Blank"]));
+        assert_eq!(generated["meshes"][0]["index"], 1);
+        let original = workshop.scene.objects[0].solid().unwrap();
+        let blank = workshop.scene.objects[1].solid().unwrap();
+        assert!((blank.volume() - 14_f64.powi(3)).abs() < 1e-6);
+        assert!(blank.bounding_box().min.x > original.bounding_box().max.x);
+        assert_eq!(blank.bounding_box().min.z, 0.);
+
+        draft["depth"] = json!(1000);
+        let scene = workshop.scene.clone();
+        assert!(
+            command(
+                &mut workshop,
+                json!({"op":"generateBlank","settings":draft})
+            )
+            .is_err()
+        );
+        assert_eq!(workshop.scene, scene);
+    }
+
+    #[test]
     fn mobile_face_preview_commit_project_roundtrip_and_export() {
         let directory = tempfile::tempdir().unwrap();
         let project = directory.path().join("Sample.workplane");
@@ -575,6 +632,68 @@ mod tests {
         let opened = command(&mut without_library, json!({"op":"open","path":project})).unwrap();
         assert_eq!(opened["die"]["mark"]["font"], key);
         assert!(without_library.resolve_font(key).is_ok());
+    }
+
+    #[test]
+    fn desktop_phone_desktop_roundtrip_preserves_font_svg_and_face_parameters() {
+        let design = tempfile::tempdir().unwrap();
+        let artwork = tempfile::tempdir().unwrap();
+        let font_path = artwork.path().join("Serif.ttf");
+        let svg_path = artwork.path().join("Icon.svg");
+        std::fs::write(&font_path, TextFont::LIBRE_BASKERVILLE).unwrap();
+        std::fs::write(&svg_path, r#"<svg xmlns="http://www.w3.org/2000/svg" width="10mm" height="10mm" viewBox="0 0 10 10"><path d="M1 1H9V9H1Z"/></svg>"#).unwrap();
+
+        let mut die = Die::new(Kind::D10);
+        die.number_faces();
+        die.set_font(TextFont::Custom(std::sync::Arc::new(
+            lettering::CustomFont::open(&font_path).unwrap(),
+        )));
+        let object = svg::Svg::open(&svg_path)
+            .unwrap()
+            .object(&svg::Settings::default())
+            .unwrap();
+        let Shape::Mesh(mesh) = object.shape else {
+            panic!("expected embedded mesh")
+        };
+        die.faces[0].mark = Mark::Svg {
+            name: object.name,
+            mesh,
+        };
+        die.faces[0].degrees = 11.;
+        die.faces[0].offset = [0.2, -0.3];
+        let mut desktop = Scene::default();
+        desktop
+            .objects
+            .push(Object::new(Shape::Die(die.clone()), [0.; 3]));
+        let project = design.path().join("Shared.workplane");
+        model::save_versioned(&desktop, &project, None).unwrap();
+        drop(artwork);
+
+        let mut phone = Workshop::default();
+        let opened = command(&mut phone, json!({"op":"open","path":project})).unwrap();
+        assert_eq!(opened["die"]["mark"]["mode"], "svg");
+        assert_eq!(opened["die"]["font"], font_key(&die.font));
+        let mut draft = opened["die"]["mark"].clone();
+        draft["depth"] = json!(0.7);
+        command(
+            &mut phone,
+            json!({"op":"editFace","preview":false,"settings":draft}),
+        )
+        .unwrap();
+        command(&mut phone, json!({"op":"save","path":project})).unwrap();
+
+        die.faces[0].depth = Some(0.7);
+        let (mut reopened, revision) = model::open_versioned(&project).unwrap();
+        assert_eq!(reopened.objects[0].shape, Shape::Die(die.clone()));
+        let Shape::Die(desktop_die) = &mut reopened.objects[0].shape else {
+            panic!("expected editable die")
+        };
+        desktop_die.faces[0].depth = Some(0.8);
+        model::save_versioned(&reopened, &project, Some(revision)).unwrap();
+        let synced = command(&mut phone, json!({"op":"open","path":project})).unwrap();
+        assert_eq!(synced["die"]["mark"]["depth"], 0.8);
+        assert_eq!(synced["die"]["font"], font_key(&die.font));
+        assert_eq!(phone.scene, reopened);
     }
 
     #[test]

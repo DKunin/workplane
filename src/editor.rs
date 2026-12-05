@@ -256,6 +256,7 @@ pub struct Editor {
     scene: Scene,
     saved: Scene,
     path: Option<PathBuf>,
+    project_revision: Option<model::ProjectRevision>,
     selection: BTreeSet<usize>,
     align_reference: Option<usize>,
     workplane: Option<Workplane>,
@@ -354,6 +355,7 @@ impl Editor {
             scene: Scene::default(),
             saved: Scene::default(),
             path: None,
+            project_revision: None,
             selection: BTreeSet::new(),
             align_reference: None,
             workplane: None,
@@ -817,6 +819,7 @@ impl Editor {
         self.scene = scene;
         self.saved = self.scene.clone();
         self.path = path;
+        self.project_revision = None;
         self.selection.clear();
         self.align_reference = None;
         self.undo.clear();
@@ -831,13 +834,14 @@ impl Editor {
     }
 
     fn open(&mut self, path: PathBuf) {
-        match model::open(&path) {
-            Ok(scene) => {
+        match model::open_versioned(&path) {
+            Ok((scene, revision)) => {
                 self.set_status(format!(
                     "Opened {}",
                     path.file_name().unwrap_or_default().to_string_lossy()
                 ));
                 self.reset(scene, Some(path));
+                self.project_revision = Some(revision);
             }
             Err(error) => self.fail(error.context("Could not open project")),
         }
@@ -871,13 +875,19 @@ impl Editor {
         let Some(path) = path else {
             return false;
         };
-        match model::save(&self.scene, &path) {
-            Ok(()) => {
+        let expected = if self.path.as_deref() == Some(path.as_path()) {
+            self.project_revision
+        } else {
+            None
+        };
+        match model::save_versioned(&self.scene, &path, expected) {
+            Ok(revision) => {
                 self.set_status(format!(
                     "Saved {}",
                     path.file_name().unwrap_or_default().to_string_lossy()
                 ));
                 self.path = Some(path);
+                self.project_revision = Some(revision);
                 self.saved = self.scene.clone();
                 true
             }
@@ -1373,7 +1383,21 @@ impl Editor {
                 let items = self.dice_dialog.take().expect("open dice dialog").items;
                 self.commit_dice(items);
             }
+            dice_dialog::Action::GenerateBlank => self.generate_die_blank(),
         }
+    }
+
+    fn generate_die_blank(&mut self) {
+        let edit = self.dice_dialog.as_ref().expect("open dice dialog");
+        let (index, die) = &edit.items[0];
+        let result = self.scene.fitted_die_blank(*index, die).map(|blank| {
+            self.change(|app| {
+                app.set_status(format!("Added {}", blank.name));
+                app.scene.objects.push(blank);
+            });
+            self.fit = true;
+        });
+        self.dice_dialog.as_mut().unwrap().set_blank_result(result);
     }
 
     fn restore_dice_preview(&mut self) {
@@ -1865,6 +1889,17 @@ impl Editor {
                     {
                         ui.close();
                         self.open_dialog();
+                    }
+                    if ui
+                        .add_enabled(self.path.is_some(), egui::Button::new("Reload Project"))
+                        .clicked()
+                    {
+                        ui.close();
+                        if self.confirm_discard()
+                            && let Some(path) = self.path.clone()
+                        {
+                            self.open(path);
+                        }
                     }
                     if ui
                         .add(egui::Button::new("Save").shortcut_text(command_shortcut(
@@ -3118,6 +3153,33 @@ impl eframe::App for Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn generate_die_blank_uses_the_draft_and_is_undoable() {
+        let ctx = egui::Context::default();
+        let mut editor = Editor::new(&ctx, None);
+        let mut die = Die::new(DieKind::D6);
+        die.size = 50.;
+        die.number_faces();
+        editor.add(Object::new(Shape::Die(die), [0.; 3]));
+        let before = editor.scene.clone();
+        editor.edit_dice(0);
+        let draft = &mut editor.dice_dialog.as_mut().unwrap().items[0].1;
+        draft.size = 16.;
+        draft.depth = 1.;
+
+        editor.generate_die_blank();
+        assert_eq!(editor.scene.objects[0], before.objects[0]);
+        let blank = &editor.scene.objects[1];
+        assert_eq!(blank.name, "D6 Blank");
+        let blank = blank.solid().unwrap();
+        assert!((blank.volume() - 14_f64.powi(3)).abs() < 1e-6);
+        assert!(blank.bounding_box().min.x > 25.);
+        assert_eq!(editor.selection, BTreeSet::from([0]));
+
+        editor.undo(false);
+        assert_eq!(editor.scene, before);
+    }
 
     #[test]
     fn dice_batch_edit_is_one_undo_step_and_preserves_individual_marks() {

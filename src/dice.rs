@@ -9,6 +9,8 @@ use manifold_rust::{
 };
 use serde::{Deserialize, Serialize};
 
+#[cfg(not(target_os = "ios"))]
+use crate::model::triangles;
 use crate::{
     lettering::{Text, TextFont},
     model::Mesh,
@@ -144,6 +146,13 @@ pub enum Mark {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AdditionalSvg {
+    pub name: String,
+    pub mesh: Arc<Mesh>,
+    pub offset: [f64; 2],
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FaceSettings {
     pub mark: Mark,
     pub degrees: f64,
@@ -159,6 +168,8 @@ pub struct FaceSettings {
     pub depth: Option<f64>,
     #[serde(default)]
     pub orientation: OrientationMark,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub additional_svg: Option<AdditionalSvg>,
 }
 
 impl Default for FaceSettings {
@@ -174,7 +185,25 @@ impl Default for FaceSettings {
             font: None,
             depth: None,
             orientation: OrientationMark::default(),
+            additional_svg: None,
         }
+    }
+}
+
+impl FaceSettings {
+    fn additional_mark(&self) -> Option<Self> {
+        let art = self.additional_svg.as_ref()?;
+        Some(Self {
+            mark: Mark::Svg {
+                name: art.name.clone(),
+                mesh: Arc::clone(&art.mesh),
+            },
+            offset: art.offset,
+            scale: 25.,
+            raised: self.raised,
+            depth: self.depth,
+            ..Self::default()
+        })
     }
 }
 
@@ -223,6 +252,16 @@ struct Blank {
     faces: Vec<Face>,
     center: DVec3,
 }
+
+#[cfg(not(target_os = "ios"))]
+pub struct FacePreview {
+    pub outline: Vec<DVec2>,
+    pub primary: Vec<[DVec2; 3]>,
+    pub additional: Vec<[DVec2; 3]>,
+    pub error: Option<String>,
+}
+
+const MARK_OVERLAP: f64 = 0.035;
 
 impl Die {
     pub fn new(kind: Kind) -> Self {
@@ -334,7 +373,54 @@ impl Die {
         )
     }
 
-    pub fn solid(&self) -> Result<Manifold> {
+    #[cfg(not(target_os = "ios"))]
+    pub fn face_preview(&self, index: usize) -> FacePreview {
+        let blank = self.blank();
+        let face = blank.faces[index].centered(&blank.vertices);
+        let local = |point: DVec3| (face.basis().transpose() * (point - face.center)).truncate();
+        let mut preview = FacePreview {
+            outline: face
+                .indices
+                .iter()
+                .map(|&i| local(blank.vertices[i]))
+                .collect(),
+            primary: Vec::new(),
+            additional: Vec::new(),
+            error: None,
+        };
+        let mut add = |face: &Face, settings: &FaceSettings, mesh: &mut Vec<_>| match self
+            .mark_profile(face, settings)
+        {
+            Ok(profile) => {
+                let top = profile.bounding_box().max.z;
+                let angle = face.mark_angle(settings).to_radians();
+                let position = local(face.center) + DVec2::from_array(settings.offset);
+                mesh.extend(
+                    triangles(&profile)
+                        .filter(|tri| tri.iter().all(|p| (p.z - top).abs() < 1e-8))
+                        .map(|tri| {
+                            tri.map(|p| position + p.truncate().rotate(DVec2::from_angle(angle)))
+                        }),
+                );
+            }
+            Err(error) => {
+                preview.error.get_or_insert_with(|| format!("{error:#}"));
+            }
+        };
+        let count = self.kind.physical_face_count();
+        for i in (index % count..self.faces.len()).step_by(count) {
+            let settings = &self.faces[i];
+            if !matches!(settings.mark, Mark::Blank) {
+                add(&blank.faces[i], settings, &mut preview.primary);
+            }
+            if let Some(art) = settings.additional_mark() {
+                add(&face, &art, &mut preview.additional);
+            }
+        }
+        preview
+    }
+
+    fn validate_geometry(&self) -> Result<()> {
         ensure!(
             self.faces.len() == self.kind.face_count(),
             "Incorrect number of die faces"
@@ -374,9 +460,11 @@ impl Die {
                 "Length modifier is out of range for this die size"
             );
         }
-        let blank = self.blank();
-        let edges = self.bumper_edges(&blank);
-        let mut body = if self.rounding > 0. {
+        Ok(())
+    }
+
+    fn unmarked_body(&self, blank: &Blank) -> Manifold {
+        if self.rounding > 0. {
             let scale = 1. - self.rounding / (self.size * 0.5);
             let mut offsets = sphere_points(self.rounding, 20);
             offsets.extend(blank.faces.iter().map(|face| face.normal * self.rounding));
@@ -398,7 +486,49 @@ impl Die {
                     .map(kernel)
                     .collect::<Vec<_>>(),
             )
-        };
+        }
+    }
+
+    pub fn fitted_blank(&self) -> Result<Manifold> {
+        self.validate_geometry()?;
+        let blank = self.blank();
+        let body = self.unmarked_body(&blank);
+        let mesh = body.get_mesh_gl64(-1);
+        let points: Vec<_> = (0..mesh.num_vert())
+            .map(|index| DVec3::from_array(mesh.get_vert_pos(index)))
+            .collect();
+        ensure!(!points.is_empty(), "Die body is empty");
+        let center = points.iter().sum::<DVec3>() / points.len() as f64;
+        let mut scale: f64 = 1.;
+        for (face, settings) in blank.faces.iter().zip(&self.faces) {
+            if settings.raised
+                || (matches!(settings.mark, Mark::Blank) && settings.additional_svg.is_none())
+            {
+                continue;
+            }
+            // Engraving extends outward from this plane. Keep the entire blank behind it.
+            let floor =
+                face.normal.dot(face.center - center) - settings.depth.unwrap_or(self.depth);
+            let extent = points
+                .iter()
+                .map(|&point| face.normal.dot(point - center))
+                .fold(0., f64::max);
+            ensure!(
+                floor.is_finite() && floor > 0.,
+                "Engraving is too deep for a fitted blank"
+            );
+            scale = scale.min(floor / extent);
+        }
+        Ok(body
+            .scale(Vec3::new(scale, scale, scale))
+            .translate(kernel(center * (1. - scale))))
+    }
+
+    pub fn solid(&self) -> Result<Manifold> {
+        self.validate_geometry()?;
+        let blank = self.blank();
+        let edges = self.bumper_edges(&blank);
+        let mut body = self.unmarked_body(&blank);
         if !edges.is_empty() {
             let radius = self.bumper_width / 2.;
             let mut offsets = sphere_points(radius, 12);
@@ -415,17 +545,24 @@ impl Die {
         }
         let mut raised = vec![body];
         let mut cutters = Vec::new();
-        for (index, (face, settings)) in blank.faces.iter().zip(&self.faces).enumerate() {
-            if matches!(settings.mark, Mark::Blank) {
-                continue;
-            }
-            let mark = self
-                .mark_solid(&blank, face, settings, &edges)
-                .with_context(|| format!("{} face {}", self.kind.name(), index + 1))?;
+        let mut add_mark = |face: &Face, settings: &FaceSettings| -> Result<()> {
+            let mark = self.mark_solid(&blank, face, settings, &edges)?;
             if settings.raised {
                 raised.push(mark);
             } else {
                 cutters.push(mark);
+            }
+            Ok(())
+        };
+        for (index, (face, settings)) in blank.faces.iter().zip(&self.faces).enumerate() {
+            if !matches!(settings.mark, Mark::Blank) {
+                add_mark(face, settings)
+                    .with_context(|| format!("{} face {}", self.kind.name(), index + 1))?;
+            }
+            if let Some(art) = settings.additional_mark() {
+                add_mark(&face.centered(&blank.vertices), &art).with_context(|| {
+                    format!("{} face {} additional SVG", self.kind.name(), index + 1)
+                })?;
             }
         }
         let body = Manifold::batch_boolean(&raised, OpType::Add);
@@ -437,27 +574,22 @@ impl Die {
         Ok(body)
     }
 
-    fn mark_solid(
-        &self,
-        blank: &Blank,
-        face: &Face,
-        settings: &FaceSettings,
-        edges: &BTreeSet<[usize; 2]>,
-    ) -> Result<Manifold> {
+    fn mark_profile(&self, face: &Face, settings: &FaceSettings) -> Result<Manifold> {
         ensure!(
             (10. ..=200.).contains(&settings.scale) && settings.degrees.is_finite(),
             "Invalid face mark size or rotation"
         );
-        let offset = DVec2::from_array(settings.offset);
-        ensure!(offset.is_finite(), "Invalid face offset");
+        ensure!(
+            DVec2::from_array(settings.offset).is_finite(),
+            "Invalid face offset"
+        );
         let size = 2. * face.radius * face.text_scale * self.mark_size * settings.scale / 10_000.;
-        let overlap = 0.035;
         let depth = settings.depth.unwrap_or(self.depth);
         ensure!(
             (0.1..=self.size * 0.2).contains(&depth),
             "Mark depth must be 0.1 mm to 20% of die size"
         );
-        let height = depth + overlap;
+        let height = depth + MARK_OVERLAP;
         let font = settings.font.as_ref().unwrap_or(&self.font);
         let mut mark = match &settings.mark {
             Mark::Text(content) => Text {
@@ -518,9 +650,20 @@ impl Die {
             ));
             mark = mark.union(&indicator);
         }
+        Ok(mark)
+    }
+
+    fn mark_solid(
+        &self,
+        blank: &Blank,
+        face: &Face,
+        settings: &FaceSettings,
+        edges: &BTreeSet<[usize; 2]>,
+    ) -> Result<Manifold> {
+        let mark = self.mark_profile(face, settings)?;
         let basis = face.basis();
         let rotated = basis * DMat3::from_rotation_z(face.mark_angle(settings).to_radians());
-        let center = face.center + basis * offset.extend(0.);
+        let center = face.center + basis * DVec2::from_array(settings.offset).extend(0.);
         let bounds = mark.bounding_box();
         for edge in Face::edges(&face.indices) {
             let [a, b] = edge.map(|index| blank.vertices[index]);
@@ -540,7 +683,12 @@ impl Die {
                 }
             }
         }
-        let position = center - face.normal * if settings.raised { overlap } else { depth };
+        let inset = if settings.raised {
+            MARK_OVERLAP
+        } else {
+            settings.depth.unwrap_or(self.depth)
+        };
+        let position = center - face.normal * inset;
         Ok(mark.transform(&Mat3x4::from_cols(
             kernel(rotated.x_axis),
             kernel(rotated.y_axis),
@@ -725,6 +873,15 @@ impl Face {
             } else {
                 0.
             }
+    }
+
+    fn centered(&self, vertices: &[DVec3]) -> Self {
+        Self {
+            center: self.indices.iter().map(|&i| vertices[i]).sum::<DVec3>()
+                / self.indices.len() as f64,
+            text_scale: 1.,
+            ..self.clone()
+        }
     }
 
     fn basis(&self) -> DMat3 {
@@ -928,6 +1085,15 @@ mod tests {
                 .solid()
                 .unwrap_or_else(|error| panic!("{kind:?}: {error:#}"));
             assert!(numbered.volume() < blank.volume(), "{kind:?}");
+            let fitted = die.fitted_blank().unwrap();
+            assert!(
+                fitted.volume() > 0. && fitted.volume() < numbered.volume(),
+                "{kind:?}"
+            );
+            assert!(
+                fitted.difference(&numbered).volume().abs() < 1e-6,
+                "{kind:?}"
+            );
             for indicator in [Indicator::Dot, Indicator::Underline] {
                 let mut has_indicator = false;
                 for face in &mut die.faces {
@@ -952,6 +1118,51 @@ mod tests {
             model::export(&scene, &stl).unwrap_or_else(|error| panic!("{kind:?}: {error:#}"));
             model::import(&stl).unwrap_or_else(|error| panic!("{kind:?}: {error:#}"));
         }
+    }
+
+    #[test]
+    fn fitted_blank_clears_the_deepest_engraving_and_ignores_relief() {
+        let mut die = Die::new(Kind::D6);
+        die.number_faces();
+        die.bumpers = true;
+        die.faces[0].depth = Some(2.);
+        die.faces[0].raised = true;
+        die.faces[1].depth = Some(1.);
+        die.faces[1].mark = Mark::Blank;
+        let svg = model::mesh_object("dot", Manifold::cylinder(1., 1., 1., 16)).unwrap();
+        let Shape::Mesh(mesh) = svg.shape else {
+            panic!("expected mesh")
+        };
+        die.faces[1].additional_svg = Some(AdditionalSvg {
+            name: svg.name,
+            mesh,
+            offset: [0.; 2],
+        });
+        die.faces[2].depth = Some(3.);
+        die.faces[2].mark = Mark::Blank;
+
+        let fitted = die.fitted_blank().unwrap();
+        assert!((fitted.volume() - (die.size - 2.).powi(3)).abs() < 1e-8);
+        assert!(fitted.difference(&die.solid().unwrap()).volume().abs() < 1e-6);
+    }
+
+    #[test]
+    fn fitted_blank_uses_the_rounded_die_with_its_custom_length() {
+        let mut die = Die::new(Kind::D10);
+        die.rounding = 0.35;
+        die.length_modifier = Some(32.);
+        die.number_faces();
+        die.faces[2].depth = Some(0.9);
+        let fitted = die.fitted_blank().unwrap();
+        let source = die.solid().unwrap();
+        let original = die.unmarked_body(&die.blank());
+        let fitted_bounds = fitted.bounding_box();
+        let original_bounds = original.bounding_box();
+        let scale = (fitted_bounds.max.x - fitted_bounds.min.x)
+            / (original_bounds.max.x - original_bounds.min.x);
+        assert!(scale > 0. && scale < 1.);
+        assert!((fitted.volume() - original.volume() * scale.powi(3)).abs() < 1e-6);
+        assert!(fitted.difference(&source).volume().abs() < 1e-6);
     }
 
     #[test]
@@ -1244,5 +1455,55 @@ mod tests {
         assert_eq!(reopened, scene);
         model::export(&reopened, &stl).unwrap();
         model::import(&stl).unwrap();
+    }
+
+    #[test]
+    fn additional_svg_preserves_the_primary_mark_and_round_trips() {
+        let mut die = Die::new(Kind::D6);
+        let face = 1;
+        die.faces[face].mark = Mark::Text("2".into());
+        let before = die.solid().unwrap().volume();
+        let profile = Manifold::cylinder(1., 1., 1., 16);
+        let object = model::mesh_object("dot", profile).unwrap();
+        let Shape::Mesh(mesh) = object.shape else {
+            panic!("expected mesh")
+        };
+        die.faces[face].additional_svg = Some(AdditionalSvg {
+            name: object.name,
+            mesh,
+            offset: [3.5, 2.5],
+        });
+        assert!(die.solid().unwrap().volume() < before);
+
+        #[cfg(not(target_os = "ios"))]
+        {
+            let preview = die.face_preview(face);
+            assert!(preview.error.is_none());
+            assert!(!preview.primary.is_empty());
+            let points = preview.additional.iter().flatten().copied();
+            let min = points.clone().fold(DVec2::splat(f64::INFINITY), DVec2::min);
+            let max = points.fold(DVec2::splat(f64::NEG_INFINITY), DVec2::max);
+            assert!(min.midpoint(max).abs_diff_eq(DVec2::new(3.5, 2.5), 1e-8));
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("additional.workplane");
+        let stl = dir.path().join("additional.stl");
+        let mut scene = Scene::default();
+        scene
+            .objects
+            .push(Object::new(Shape::Die(die.clone()), [0.; 3]));
+        model::save(&scene, &project).unwrap();
+        let reopened = model::open(&project).unwrap();
+        assert_eq!(reopened, scene);
+        model::export(&reopened, &stl).unwrap();
+        model::import(&stl).unwrap();
+
+        die.faces[face].mark = Mark::Blank;
+        die.faces[face].raised = true;
+        assert!(die.solid().unwrap().volume() > die.size.powi(3));
+        die.faces[face].additional_svg.as_mut().unwrap().offset = [die.size, 0.];
+        let error = format!("{:#}", die.solid().err().unwrap());
+        assert!(error.contains("additional SVG") && error.contains("crosses the edge"));
     }
 }

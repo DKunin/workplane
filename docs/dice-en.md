@@ -33,6 +33,8 @@ Dice creation, font outlines, and STL export all run locally. The guide uses the
 
 To edit several dice at once, Shift-click them and choose **Edit dice…**. The dialog offers common settings and **Auto-number** for the selection. Select one die to edit its faces.
 
+Select a single die and click **Generate Blank** in its editor to add a separate, unmarked solid to the project. The blank preserves the body's proportions and scales to clear the engraved numbers and artwork, including individual depth overrides. Raised marks and edge bumpers are omitted. The command uses the current editor settings. Use **Apply** to update the original die.
+
 ## 4. Customize a face
 
 1. Select one editable die, click **Pick face**, and click the desired surface in the viewport. You can also open **Edit die…** and choose a face or mark position from the dropdown.
@@ -40,6 +42,10 @@ To edit several dice at once, Shift-click them and choose **Edit dice…**. The 
 3. Choose **Engraved** to cut the mark into the face or **Raised** to add relief. Enable **Face depth / height → Override** to give that mark its own depth or height. For example, start with **0.4 mm** for an engraved icon.
 4. Start with **Face scale** at **100%**. Use **Rotation** or **Rotation offset**, **Horizontal offset**, and **Vertical offset** to fit the artwork. If Workplane reports that a mark crosses an edge, reduce its scale or move it toward the center. Check that thin parts of the artwork remain printable in your slicer.
 5. For a different font on one text face, use **Face font**. **Use die font** restores inheritance. Selecting a font under **Font for all text faces** clears individual overrides. To add a font, open **File → Manage Fonts… → Add font…** and choose a `.ttf` or `.otf` file. Projects retain the fonts already assigned to marks and the geometry from face SVGs.
+
+### Place an additional SVG
+
+Under **Additional SVG**, choose **Load SVG…** to add artwork alongside the primary mark. Set **X offset** and **Y offset** in millimeters from the physical face center. Positive X moves right and positive Y moves up in **Face preview**. Both marks share the **Engraved** or **Raised** setting and depth. **Replace…** keeps the position and **Remove** clears the additional graphic.
 
 ### Distinguish 6 and 9
 
@@ -55,3 +61,5 @@ Set **Bumpers** to **On** and adjust **Bumper width**. Clear **Bumper around thi
 - Clicking outside live preview with unapplied changes offers **Apply changes**, **Discard**, and **Keep editing**. **Apply changes** updates the design. Use **File → Save** separately to write the project to disk.
 - Use **File → Export STL…** or the export button in the top-right toolbar. STL export includes all solid objects in the project, regardless of selection. To export individual dice, keep separate project copies with one die in each before exporting. Arrange dice so they do not intersect when exporting a complete set.
 - Open the STL in a slicer, confirm the scale in millimeters, and inspect the numbers, fine details, and print orientation. Reopen the `.workplane` file in Workplane to revise the design.
+
+For the same editable project on Mac and iPhone, follow the [handoff instructions](../ios/README.md#continue-a-project-from-your-mac).
