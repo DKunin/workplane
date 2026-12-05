@@ -1,6 +1,8 @@
 // The desktop model also exposes desktop-only editing helpers.
 #![allow(dead_code)]
 
+#[path = "../../../src/app_data.rs"]
+mod app_data;
 #[path = "../../../src/dice.rs"]
 mod dice;
 #[path = "../../../src/font_library.rs"]

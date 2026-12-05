@@ -7,7 +7,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 
-use crate::{lettering::CustomFont, model::atomic_write};
+use crate::{app_data, lettering::CustomFont, model::atomic_write};
 
 pub struct FontLibrary {
     path: PathBuf,
@@ -16,16 +16,7 @@ pub struct FontLibrary {
 
 impl FontLibrary {
     pub fn user() -> Result<Self> {
-        #[cfg(windows)]
-        let support = std::env::var_os("APPDATA")
-            .filter(|path| !path.is_empty())
-            .map(PathBuf::from)
-            .context("Could not find the Windows application data directory")?;
-        #[cfg(not(windows))]
-        let support = std::env::home_dir()
-            .context("Could not find the user directory")?
-            .join("Library/Application Support");
-        Self::open(support.join("Workplane").join("fonts.json"))
+        Self::open(app_data::user_directory()?.join("fonts.json"))
     }
 
     pub(crate) fn open(path: PathBuf) -> Result<Self> {

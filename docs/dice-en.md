@@ -15,7 +15,7 @@ Dice creation, font outlines, and STL export all run locally. The guide uses the
 1. Choose **File → New**. In the right sidebar, scroll to **Editable dice** and click **D6** to add it to the workplane. You can also drag a thumbnail to place it at a specific spot. Choose from **Editable dice** to get face controls. The dice in **Shapes** are fixed mesh blanks.
 2. Select the die and click **Edit die…** in **Selection**. Set **Size** to **16 mm**, **Mark size** to **38%**, and **Mark depth / height** to **0.5 mm** as a starting point. Leave **Edge rounding** at **0 mm** and **Bumpers** off for this first example.
 3. Enable **Live preview**, choose a font under **Font for all text faces**, and click **Auto-number**. A new numbered die uses engraved marks by default. On a D6, opposite faces add to 7.
-4. Click **Apply**. Right-drag the view to inspect different faces, use **Bottom** to see underneath, or click **Fit** to frame the model. Save an editable `.workplane` project using **File → Save** (⌘S / Ctrl+S).
+4. Click **Apply**. Right-drag the view to inspect different faces, or use **Iso**, **Top**, **Front**, or **Bottom** to center the view on the selection. **Fit** frames the whole scene. Save the editable `.workplane` project using **File → Save** (⌘S / Ctrl+S) and reopen it from **File → Recent Projects**.
 
 ## 3. Choose a shape and its dimensions
 

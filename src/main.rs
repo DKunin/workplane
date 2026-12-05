@@ -1,5 +1,6 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod app_data;
 mod dense_mesh;
 mod dice;
 mod dice_dialog;

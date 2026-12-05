@@ -14,6 +14,7 @@ use glam::{DMat3, DQuat, DVec2, DVec3, Vec3};
 use rfd::{FileDialog, MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
 
 use crate::{
+    app_data::{self, RecentProjects},
     dense_mesh::DENSE_TRIANGLES,
     dice::{Die, Kind as DieKind},
     dice_dialog::{self, DiceDialog},
@@ -257,6 +258,7 @@ pub struct Editor {
     scene: Scene,
     saved: Scene,
     path: Option<PathBuf>,
+    recent_projects: RecentProjects,
     project_revision: Option<model::ProjectRevision>,
     selection: BTreeSet<usize>,
     align_reference: Option<usize>,
@@ -356,6 +358,7 @@ impl Editor {
             scene: Scene::default(),
             saved: Scene::default(),
             path: None,
+            recent_projects: RecentProjects::default(),
             project_revision: None,
             selection: BTreeSet::new(),
             align_reference: None,
@@ -389,8 +392,17 @@ impl Editor {
             allow_close: false,
             fit: false,
         };
+        let recent_result = app_data::user_directory().and_then(|directory| {
+            app.recent_projects
+                .load(directory.join("recent-projects.json"))
+        });
         if let Some(path) = path {
             app.open(path);
+        }
+        if let Err(error) = recent_result
+            && !app.error
+        {
+            app.fail(error);
         }
         app
     }
@@ -841,8 +853,9 @@ impl Editor {
                     "Opened {}",
                     path.file_name().unwrap_or_default().to_string_lossy()
                 ));
-                self.reset(scene, Some(path));
+                self.reset(scene, Some(path.clone()));
                 self.project_revision = Some(revision);
+                self.remember_project(&path);
             }
             Err(error) => self.fail(error.context("Could not open project")),
         }
@@ -887,15 +900,22 @@ impl Editor {
                     "Saved {}",
                     path.file_name().unwrap_or_default().to_string_lossy()
                 ));
-                self.path = Some(path);
+                self.path = Some(path.clone());
                 self.project_revision = Some(revision);
                 self.saved = self.scene.clone();
+                self.remember_project(&path);
                 true
             }
             Err(error) => {
                 self.fail(error.context("Could not save project"));
                 false
             }
+        }
+    }
+
+    fn remember_project(&mut self, path: &Path) {
+        if let Err(error) = self.recent_projects.remember(path) {
+            self.fail(error);
         }
     }
 
@@ -1965,6 +1985,31 @@ impl Editor {
                         ui.close();
                         self.open_dialog();
                     }
+                    ui.menu_button("Recent Projects", |ui| {
+                        if self.recent_projects.paths().is_empty() {
+                            ui.weak("No recent projects");
+                        }
+                        let mut chosen = None;
+                        for path in self.recent_projects.paths() {
+                            let name = path
+                                .file_name()
+                                .unwrap_or(path.as_os_str())
+                                .to_string_lossy();
+                            if ui
+                                .button(name)
+                                .on_hover_text(path.display().to_string())
+                                .clicked()
+                            {
+                                chosen = Some(path.clone());
+                            }
+                        }
+                        if let Some(path) = chosen {
+                            ui.close();
+                            if self.confirm_discard() {
+                                self.open(path);
+                            }
+                        }
+                    });
                     if ui
                         .add_enabled(self.path.is_some(), egui::Button::new("Reload Project"))
                         .clicked()
@@ -2625,27 +2670,37 @@ impl Editor {
                         self.picking_ruler = false;
                         self.set_status("Ruler cleared");
                     }
-                    if ui.button("Iso").clicked() {
-                        self.camera.yaw = -0.91;
-                        self.camera.pitch = 0.62;
-                    }
-                    if ui.button("Top").clicked() {
-                        self.camera.yaw = -std::f32::consts::FRAC_PI_2;
-                        self.camera.pitch = 1.565;
-                    }
-                    if ui.button("Front").clicked() {
-                        self.camera.yaw = -std::f32::consts::FRAC_PI_2;
-                        self.camera.pitch = 0.04;
-                    }
-                    if ui.button("Bottom").clicked() {
-                        self.camera.yaw = -std::f32::consts::FRAC_PI_2;
-                        self.camera.pitch = -1.565;
+                    let front_yaw = -std::f32::consts::FRAC_PI_2;
+                    for (label, yaw, pitch) in [
+                        ("Iso", -0.91, 0.62),
+                        ("Top", front_yaw, 1.565),
+                        ("Front", front_yaw, 0.04),
+                        ("Bottom", front_yaw, -1.565),
+                    ] {
+                        if ui.button(label).clicked() {
+                            self.set_preset_view(yaw, pitch);
+                            ui.ctx().request_repaint();
+                        }
                     }
                 });
             },
         );
         if let Some(reference) = self.align_reference {
             self.align_controls(ui, rect, reference);
+        }
+    }
+
+    fn set_preset_view(&mut self, yaw: f32, pitch: f32) {
+        self.camera.yaw = yaw;
+        self.camera.pitch = pitch;
+        let bounds = self
+            .meshes
+            .iter()
+            .filter(|mesh| self.selection.contains(&mesh.index))
+            .map(|mesh| (mesh.min(), mesh.max()))
+            .reduce(|(lo, hi), (min, max)| (lo.min(min), hi.max(max)));
+        if let Some((min, max)) = bounds {
+            self.camera.target = min.midpoint(max);
         }
     }
 
@@ -2837,6 +2892,17 @@ impl Editor {
                             (height + delta).clamp(0.1_f64.min(height), 10_000_f64.max(height));
                         if let Err(error) = next.resize_height(bounds_min.z, height, target) {
                             self.fail(error);
+                            return;
+                        }
+                        if matches!(next.shape, Shape::Die(_))
+                            && next != self.scene.objects[index]
+                            && let Ok(mesh) =
+                                self.meshes.binary_search_by_key(&index, |mesh| mesh.index)
+                        {
+                            self.meshes[mesh]
+                                .set_height_pose(DVec3::from_array(next.position), target);
+                            self.scene.objects[index] = next;
+                            self.update_transforms();
                             return;
                         }
                     }
@@ -3238,6 +3304,138 @@ impl eframe::App for Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recent_projects_survive_reopening_and_track_successful_opens_and_saves() -> anyhow::Result<()>
+    {
+        let directory = tempfile::tempdir()?;
+        let list = directory.path().join("recent.json");
+        let first = directory.path().join("first.workplane");
+        let second = directory.path().join("second.workplane");
+        model::save(&Scene::default(), &first)?;
+        model::save(&Scene::default(), &second)?;
+        let ctx = egui::Context::default();
+        let mut editor = Editor::new(&ctx, None);
+        editor.recent_projects = RecentProjects::default();
+        editor.recent_projects.load(list.clone())?;
+        editor.open(first.clone());
+        editor.open(second.clone());
+        editor.open(first.clone());
+        let saved = directory.path().join("saved.workplane");
+        editor.path = Some(saved.clone());
+        editor.project_revision = None;
+        assert!(editor.save(false));
+        editor.open(directory.path().join("missing.workplane"));
+        assert!(editor.error);
+
+        let mut reopened = RecentProjects::default();
+        reopened.load(list)?;
+        assert_eq!(reopened.paths(), [saved, first, second]);
+        Ok(())
+    }
+
+    #[test]
+    fn preset_views_center_the_selection_at_the_current_zoom() {
+        let ctx = egui::Context::default();
+        let mut editor = Editor::new(&ctx, None);
+        editor.add(Primitive::Box.object([-80., 0., 0.]));
+        editor.add(Primitive::EditableDie(DieKind::D6).object([20., 15., 4.]));
+        let center = editor.meshes[1].min().midpoint(editor.meshes[1].max());
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(850., 600.));
+        let zoom = editor.camera.distance;
+        for (yaw, pitch) in [
+            (-0.91, 0.62),
+            (-1.57, 1.565),
+            (-1.57, 0.04),
+            (-1.57, -1.565),
+        ] {
+            editor.camera.target = Vec3::ZERO;
+            editor.set_preset_view(yaw, pitch);
+            assert_eq!(editor.camera.target, center);
+            assert_eq!(editor.camera.distance, zoom);
+            let projected = viewport::project(editor.camera.matrix(rect), rect, center).unwrap();
+            assert!(projected.distance(rect.center()) < 1e-3);
+        }
+        editor.select(None, false);
+        editor.set_preset_view(-0.91, 0.62);
+        assert_eq!(editor.camera.target, center);
+    }
+
+    #[test]
+    fn numbered_die_height_drag_reuses_geometry_and_keeps_bounds_and_picking_exact() {
+        let ctx = egui::Context::default();
+        let mut editor = Editor::new(&ctx, None);
+        let mut die = Die::new(DieKind::D20);
+        die.number_faces();
+        let mut object = Object::new(Shape::Die(die), [7., -4., 3.]);
+        object.rotation = [11., 23., 5.];
+        editor.add(object);
+        let scene = editor.scene.clone();
+        let geometry = Arc::clone(&editor.geometry);
+        let mesh = &editor.meshes[0];
+        let facets = Arc::clone(&mesh.facets);
+        let (bounds_min, dimensions) = (mesh.bounds_min(), mesh.dimensions);
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(850., 600.));
+        let start = rect.center();
+        editor.drag = Some(Drag {
+            scene: scene.clone(),
+            start,
+            gesture: Gesture::Handle {
+                index: 0,
+                control: Handle::Height,
+                bounds_min,
+                dimensions,
+                footprint: None,
+            },
+        });
+        for delta in [3., 6., -2., 8.] {
+            let offset = delta / editor.camera.units_per_point(rect.height());
+            editor.update_drag(
+                start - egui::vec2(0., offset),
+                editor.camera.matrix(rect),
+                rect,
+                false,
+            );
+            let mesh = &editor.meshes[0];
+            assert!(Arc::ptr_eq(&facets, &mesh.facets));
+            assert!(Arc::ptr_eq(&geometry, &editor.geometry));
+            assert!(mesh.bounds_min().abs_diff_eq(bounds_min, 1e-8));
+            assert_eq!(mesh.dimensions.z, dimensions.z + f64::from(delta));
+        }
+        let object = &editor.scene.objects[0];
+        let rebuilt = vec![DisplayMesh::new(
+            0,
+            &object.solid().unwrap(),
+            DVec3::from_array(object.position),
+        )];
+        let center = editor.meshes[0].min().midpoint(editor.meshes[0].max());
+        let ray = (center + Vec3::Z * 50., Vec3::NEG_Z);
+        let measured = viewport::pick_surface(&editor.meshes, ray).unwrap();
+        let expected = viewport::pick_surface(&rebuilt, ray).unwrap();
+        assert!(
+            measured
+                .plane
+                .origin
+                .abs_diff_eq(expected.plane.origin, 1e-8)
+        );
+        assert!(
+            measured
+                .plane
+                .normal()
+                .abs_diff_eq(expected.plane.normal(), 1e-8)
+        );
+        let plane = Workplane::from_face(DVec3::ZERO, DVec3::new(0.5, 0., 0.75_f64.sqrt()));
+        assert!(
+            editor.meshes[0]
+                .footprint(plane)
+                .dimensions()
+                .abs_diff_eq(rebuilt[0].footprint(plane).dimensions(), 1e-8)
+        );
+        let drag = editor.drag.take().unwrap();
+        editor.checkpoint(drag.scene);
+        editor.undo(false);
+        assert_eq!(editor.scene, scene);
+    }
 
     #[test]
     fn viewport_double_click_opens_the_editor_only_for_editable_dice() {

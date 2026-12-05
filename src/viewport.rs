@@ -99,7 +99,8 @@ impl DisplayMesh {
         let edges = adjacency
             .into_iter()
             .filter_map(|(indices, edge)| {
-                (!matches!(edge, Edge::Smooth)).then(|| indices.map(|index| point(index).as_vec3()))
+                (!matches!(edge, Edge::Smooth))
+                    .then(|| indices.map(|index| (point(index) - position).as_vec3()))
             })
             .collect();
         Self {
@@ -163,8 +164,16 @@ impl DisplayMesh {
         self.plane_bounds.set(None);
     }
 
+    pub fn set_height_pose(&mut self, position: DVec3, height: f64) {
+        debug_assert!(self.dense.is_none());
+        self.linear.z_axis.z *= height / self.dimensions.z;
+        self.dimensions.z = height;
+        self.position = position;
+        self.plane_bounds.set(None);
+    }
+
     pub fn gpu_transform(&self) -> GpuTransform {
-        if self.dense.is_some() {
+        if self.linear != DMat3::IDENTITY {
             GpuTransform {
                 model: DMat4::from_mat3_translation(self.linear, self.position)
                     .as_mat4()
@@ -175,18 +184,27 @@ impl DisplayMesh {
             }
         } else {
             GpuTransform {
-                model: Mat4::from_translation(self.translation().as_vec3()).to_cols_array_2d(),
+                model: Mat4::from_translation(self.position.as_vec3()).to_cols_array_2d(),
                 ..Default::default()
             }
         }
     }
 
-    pub fn translation(&self) -> DVec3 {
-        self.position - self.evaluated_at
+    // Dense vertices already use object coordinates. Evaluated facets retain world coordinates.
+    fn vertex_origin(&self) -> DVec3 {
+        if self.dense.is_some() {
+            DVec3::ZERO
+        } else {
+            self.evaluated_at
+        }
     }
 
     pub fn bounds_min(&self) -> DVec3 {
-        self.bounds_min + self.translation()
+        if self.dense.is_some() {
+            self.bounds_min + (self.position - self.evaluated_at)
+        } else {
+            self.position + self.linear * (self.bounds_min - self.evaluated_at)
+        }
     }
 
     pub fn min(&self) -> Vec3 {
@@ -221,7 +239,7 @@ impl DisplayMesh {
                     max += origin;
                 } else {
                     for &vertex in self.facets.iter().flatten() {
-                        let point = to_local * (vertex - self.bounds_min);
+                        let point = to_local * (self.linear * (vertex - self.bounds_min));
                         min = min.min(point);
                         max = max.max(point);
                     }
@@ -334,6 +352,7 @@ pub fn vertices(meshes: &Meshes, color: impl Fn(usize) -> [f32; 4]) -> Arc<Rende
             if (base[3] < 1.) != translucent {
                 continue;
             }
+            let origin = mesh.vertex_origin();
             for &[a, b, c] in mesh.facets.iter() {
                 let normal = (b - a)
                     .cross(c - a)
@@ -342,7 +361,7 @@ pub fn vertices(meshes: &Meshes, color: impl Fn(usize) -> [f32; 4]) -> Arc<Rende
                     .to_array();
                 geometry.vertices.extend([a, b, c].map(|point| Vertex {
                     normal,
-                    ..Vertex::new(point.as_vec3(), base, mesh.index as u32)
+                    ..Vertex::new((point - origin).as_vec3(), base, mesh.index as u32)
                 }));
             }
         }
@@ -467,7 +486,7 @@ pub fn snap_vertex_on_plane(
     let mut distance = 10_f32.powi(2);
     let mut snapped = None;
     for mesh in meshes {
-        let translation = mesh.translation();
+        let origin = mesh.vertex_origin();
         let mut consider = |vertex: DVec3| {
             if plane.signed_distance(vertex).abs() <= 1e-8
                 && let Some(projected) = project(matrix, rect, vertex.as_vec3())
@@ -485,7 +504,7 @@ pub fn snap_vertex_on_plane(
             }
         } else {
             for &vertex in mesh.facets.iter().flatten() {
-                consider(vertex + translation);
+                consider(mesh.position + mesh.linear * (vertex - origin));
             }
         }
     }
@@ -507,13 +526,12 @@ pub fn pick_surface(meshes: &Meshes, (origin, direction): (Vec3, Vec3)) -> Optio
     let mut nearest = f64::INFINITY;
     let mut hit = None;
     for mesh in meshes {
+        let vertex_origin = mesh.vertex_origin();
+        let inverse = mesh.linear.inverse();
+        let local_origin = inverse * (origin - mesh.position) + vertex_origin;
+        let local_direction = inverse * direction;
         if let Some(dense) = &mesh.dense {
-            let inverse = mesh.linear.inverse();
-            if let Some((t, point, normal)) = dense.pick(
-                inverse * (origin - mesh.position),
-                inverse * direction,
-                nearest,
-            ) {
+            if let Some((t, point, normal)) = dense.pick(local_origin, local_direction, nearest) {
                 nearest = t;
                 hit = Some(SurfaceHit {
                     index: mesh.index,
@@ -524,15 +542,17 @@ pub fn pick_surface(meshes: &Meshes, (origin, direction): (Vec3, Vec3)) -> Optio
                 });
             }
         } else {
-            let local_origin = origin - mesh.translation();
             for &triangle in mesh.facets.iter() {
                 if let Some((t, point, normal)) =
-                    triangle_hit(triangle, local_origin, direction, nearest)
+                    triangle_hit(triangle, local_origin, local_direction, nearest)
                 {
                     nearest = t;
                     hit = Some(SurfaceHit {
                         index: mesh.index,
-                        plane: Workplane::from_face(point + mesh.translation(), normal.normalize()),
+                        plane: Workplane::from_face(
+                            mesh.position + mesh.linear * (point - vertex_origin),
+                            (inverse.transpose() * normal).normalize(),
+                        ),
                     });
                 }
             }
