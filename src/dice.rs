@@ -682,7 +682,14 @@ impl Die {
         let basis = face.basis();
         let rotated = basis * DMat3::from_rotation_z(face.mark_angle(settings).to_radians());
         let center = face.center + basis * DVec2::from_array(settings.offset).extend(0.);
-        let bounds = mark.bounding_box();
+        let mesh = mark.get_mesh_gl64(-1);
+        let footprint: Vec<_> = (0..mesh.num_vert())
+            .map(|index| {
+                let [x, y, _] = mesh.get_vert_pos(index);
+                center + rotated * DVec3::new(x, y, 0.)
+            })
+            .collect();
+        ensure!(!footprint.is_empty(), "Mark has no geometry");
         for edge in Face::edges(&face.indices) {
             let [a, b] = edge.map(|index| blank.vertices[index]);
             let side = b - a;
@@ -691,15 +698,15 @@ impl Die {
             } else {
                 0.
             });
-            for x in [bounds.min.x, bounds.max.x] {
-                for y in [bounds.min.y, bounds.max.y] {
-                    let point = center + rotated * DVec3::new(x, y, 0.);
-                    ensure!(
-                        side.cross(point - a).dot(face.normal) >= (margin + 0.01) * side.length(),
-                        "Mark crosses the edge. Reduce its size or offset."
-                    );
-                }
-            }
+            let inward = face.normal.cross(side);
+            let clearance = (margin + 0.01) * side.length();
+            // The distance from an edge is linear across each triangle.
+            ensure!(
+                footprint
+                    .iter()
+                    .all(|&point| inward.dot(point - a) >= clearance),
+                "Mark crosses the edge. Reduce its size or offset."
+            );
         }
         let inset = if settings.raised {
             MARK_OVERLAP
@@ -1480,6 +1487,39 @@ mod tests {
         assert_eq!(reopened, scene);
         model::export(&reopened, &stl).unwrap();
         model::import(&stl).unwrap();
+    }
+
+    #[test]
+    fn triangular_engraving_fits_d20_face_with_bumpers() {
+        let dir = tempfile::tempdir().unwrap();
+        let svg_path = dir.path().join("triangle.svg");
+        std::fs::write(&svg_path, r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 87"><path d="M0 87 50 0 100 87Z"/></svg>"#).unwrap();
+        let Shape::Mesh(mesh) = svg::Svg::open(&svg_path)
+            .unwrap()
+            .object(&svg::Settings::default())
+            .unwrap()
+            .shape
+        else {
+            panic!("expected SVG mesh")
+        };
+        let mut die = Die::new(Kind::D20);
+        die.bumpers = true;
+        let blank = die.solid().unwrap().volume();
+        let face = &mut die.faces[19];
+        face.mark = Mark::Svg {
+            name: "triangle".into(),
+            mesh,
+        };
+        face.scale = 320.;
+        face.degrees = -22.76;
+        face.offset = [0.7, 1.5];
+        let engraved = die.solid().unwrap();
+        assert_eq!(engraved.status(), manifold_rust::types::Error::NoError);
+        assert!(engraved.volume() < blank);
+
+        die.faces[19].offset[0] = 4.;
+        let error = format!("{:#}", die.solid().err().unwrap());
+        assert!(error.contains("D20 face 20: Mark crosses the edge"));
     }
 
     #[test]
