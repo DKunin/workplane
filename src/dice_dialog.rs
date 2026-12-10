@@ -7,8 +7,8 @@ use rfd::FileDialog;
 
 use crate::{
     dice::{
-        AdditionalSvg, CRYSTAL_BODY_RANGE, CRYSTAL_POINT_RANGE, Die, FacePreview, FaceSettings,
-        Indicator, Kind, Mark,
+        AdditionalSvg, CRYSTAL_BODY_RANGE, CRYSTAL_POINT_RANGE, Die, FaceEditFrame, FacePreview,
+        FaceSettings, Indicator, Kind, Mark,
     },
     lettering::{CustomFont, TextFont},
     model::Shape,
@@ -127,22 +127,30 @@ impl DiceDialog {
                                 }
                             });
                         let before = die.faces[self.face].clone();
+                        let frame = die.face_edit_frame(self.face);
                         let result = if side_by_side {
                             ui.columns(2, |columns| {
-                                let first = primary_fields(&mut columns[0], die, self.face, fonts);
+                                let first =
+                                    primary_fields(&mut columns[0], die, self.face, frame, fonts);
                                 let second = additional_fields(
                                     &mut columns[1],
                                     die,
                                     self.face,
+                                    frame,
                                     &mut self.face_preview,
                                 );
                                 first.and(second)
                             })
                         } else {
-                            let first = primary_fields(ui, die, self.face, fonts);
+                            let first = primary_fields(ui, die, self.face, frame, fonts);
                             ui.separator();
-                            let second =
-                                additional_fields(ui, die, self.face, &mut self.face_preview);
+                            let second = additional_fields(
+                                ui,
+                                die,
+                                self.face,
+                                frame,
+                                &mut self.face_preview,
+                            );
                             first.and(second)
                         };
                         if let Err(error) = result {
@@ -467,6 +475,7 @@ fn primary_fields(
     ui: &mut egui::Ui,
     die: &mut Die,
     index: usize,
+    frame: FaceEditFrame,
     fonts: &[Arc<CustomFont>],
 ) -> Result<()> {
     let result = face_fields(
@@ -475,6 +484,7 @@ fn primary_fields(
         &die.font,
         die.depth,
         die.size,
+        frame,
         fonts,
     );
     let mut bumper = die.faces[index].bumper;
@@ -513,6 +523,7 @@ fn additional_fields(
     ui: &mut egui::Ui,
     die: &mut Die,
     index: usize,
+    frame: FaceEditFrame,
     cache: &mut Option<(usize, Die, FacePreview)>,
 ) -> Result<()> {
     ui.heading("Additional SVG");
@@ -537,11 +548,12 @@ fn additional_fields(
         *artwork = None;
     }
     let result = import.map(|replacement| {
-        if let Some(replacement) = replacement {
+        if let Some(mut replacement) = replacement {
             if let Some(previous) = artwork {
                 previous.name = replacement.name;
                 previous.mesh = replacement.mesh;
             } else {
+                replacement.degrees = frame.degrees;
                 *artwork = Some(replacement);
             }
         }
@@ -554,26 +566,28 @@ fn additional_fields(
                 svg_scale_field(ui, &mut artwork.scale);
                 ui.end_row();
                 ui.label("Rotation");
-                ui.add(face_rotation_drag(&mut artwork.degrees));
+                face_rotation_field(ui, &mut artwork.degrees, frame.degrees);
                 ui.end_row();
             });
+        let mut offset = frame.to_editor(artwork.offset.into()).to_array();
+        let mut changed = false;
         ui.columns(2, |columns| {
             for ((column, axis), value) in columns
                 .iter_mut()
                 .zip(["X offset", "Y offset"])
-                .zip(&mut artwork.offset)
+                .zip(&mut offset)
             {
                 column.label(axis);
-                column.add(
-                    egui::DragValue::new(value)
-                        .speed(0.05)
-                        .range(-600. ..=600.)
-                        .suffix(" mm"),
-                );
+                changed |= column.add(face_offset_drag(value, 600.)).changed();
             }
         });
+        if changed {
+            artwork.offset = frame.to_model(offset.into()).to_array();
+        }
     }
-    let offset = artwork.as_ref().map(|art| DVec2::from_array(art.offset));
+    let offset = artwork
+        .as_ref()
+        .map(|art| frame.to_editor(art.offset.into()));
     ui.label("Face preview");
     let entering_face = cache.as_ref().is_none_or(|(face, _, _)| *face != index);
     if cache
@@ -696,11 +710,30 @@ fn svg_scale_field(ui: &mut egui::Ui, scale: &mut f64) {
         .on_hover_text("Drag up to 200% or click the number to type a larger value.");
 }
 
-fn face_rotation_drag(degrees: &mut f64) -> egui::DragValue<'_> {
-    egui::DragValue::new(degrees)
-        .range(-180. ..=180.)
-        .speed(0.5)
-        .suffix("°")
+fn face_rotation_field(ui: &mut egui::Ui, degrees: &mut f64, initial: f64) {
+    let mut relative = (*degrees - initial) % 360.;
+    if relative.abs() > 180. {
+        relative -= 360. * relative.signum();
+    }
+    if ui
+        .add(
+            egui::DragValue::new(&mut relative)
+                .range(-180. ..=180.)
+                .speed(0.5)
+                .suffix("°"),
+        )
+        .changed()
+    {
+        *degrees = initial + relative;
+    }
+}
+
+fn face_offset_drag(value: &mut f64, limit: f64) -> egui::DragValue<'_> {
+    egui::DragValue::new(value)
+        .range(-limit..=limit)
+        .clamp_existing_to_range(false)
+        .speed(0.05)
+        .suffix(" mm")
 }
 
 fn face_fields(
@@ -709,8 +742,11 @@ fn face_fields(
     die_font: &TextFont,
     die_depth: f64,
     die_size: f64,
+    frame: FaceEditFrame,
     fonts: &[Arc<CustomFont>],
 ) -> Result<()> {
+    let was_blank = matches!(face.mark, Mark::Blank);
+    let initial = if face.align_to_tip { 0. } else { frame.degrees };
     let mut import = false;
     ui.horizontal(|ui| {
         if ui
@@ -733,6 +769,9 @@ fn face_fields(
             name: art.name,
             mesh: art.mesh,
         };
+    }
+    if was_blank && !matches!(face.mark, Mark::Blank) {
+        face.degrees = initial;
     }
     match &mut face.mark {
         Mark::Text(text) => {
@@ -843,25 +882,21 @@ fn face_fields(
                     );
                 }
                 ui.end_row();
-                ui.label(if face.align_to_tip {
-                    "Rotation offset"
-                } else {
-                    "Rotation"
-                });
-                ui.add(face_rotation_drag(&mut face.degrees));
+                ui.label("Rotation");
+                face_rotation_field(ui, &mut face.degrees, initial);
                 ui.end_row();
+                let mut offset = frame.to_editor(face.offset.into()).to_array();
+                let mut changed = false;
                 for (label, value) in ["Horizontal offset", "Vertical offset"]
                     .into_iter()
-                    .zip(&mut face.offset)
+                    .zip(&mut offset)
                 {
                     ui.label(label);
-                    ui.add(
-                        egui::DragValue::new(value)
-                            .range(-150. ..=150.)
-                            .speed(0.05)
-                            .suffix(" mm"),
-                    );
+                    changed |= ui.add(face_offset_drag(value, 150.)).changed();
                     ui.end_row();
+                }
+                if changed {
+                    face.offset = frame.to_model(offset.into()).to_array();
                 }
             }
         });

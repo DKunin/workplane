@@ -282,6 +282,23 @@ pub struct FacePreview {
     pub error: Option<String>,
 }
 
+#[cfg(not(target_os = "ios"))]
+#[derive(Clone, Copy)]
+pub struct FaceEditFrame {
+    pub degrees: f64,
+}
+
+#[cfg(not(target_os = "ios"))]
+impl FaceEditFrame {
+    pub fn to_editor(self, point: DVec2) -> DVec2 {
+        point.rotate(DVec2::from_angle(-self.degrees.to_radians()))
+    }
+
+    pub fn to_model(self, point: DVec2) -> DVec2 {
+        point.rotate(DVec2::from_angle(self.degrees.to_radians()))
+    }
+}
+
 const MARK_OVERLAP: f64 = 0.035;
 
 impl Die {
@@ -395,10 +412,17 @@ impl Die {
     }
 
     #[cfg(not(target_os = "ios"))]
+    pub fn face_edit_frame(&self, index: usize) -> FaceEditFrame {
+        self.blank().faces[index].edit_frame()
+    }
+
+    #[cfg(not(target_os = "ios"))]
     pub fn face_preview(&self, index: usize) -> FacePreview {
         let blank = self.blank();
         let face = blank.faces[index].centered(&blank.vertices);
-        let local = |point: DVec3| (face.basis().transpose() * (point - face.center)).truncate();
+        let frame = face.edit_frame();
+        let basis = face.basis().transpose();
+        let local = |point: DVec3| frame.to_editor((basis * (point - face.center)).truncate());
         let mut preview = FacePreview {
             outline: face
                 .indices
@@ -414,14 +438,13 @@ impl Die {
         {
             Ok(profile) => {
                 let top = profile.bounding_box().max.z;
-                let angle = face.mark_angle(settings).to_radians();
-                let position = local(face.center) + DVec2::from_array(settings.offset);
+                let angle =
+                    DVec2::from_angle((face.mark_angle(settings) - frame.degrees).to_radians());
+                let position = local(face.center) + frame.to_editor(settings.offset.into());
                 mesh.extend(
                     triangles(&profile)
                         .filter(|tri| tri.iter().all(|p| (p.z - top).abs() < 1e-8))
-                        .map(|tri| {
-                            tri.map(|p| position + p.truncate().rotate(DVec2::from_angle(angle)))
-                        }),
+                        .map(|tri| tri.map(|p| position + p.truncate().rotate(angle))),
                 );
             }
             Err(error) => {
@@ -919,6 +942,13 @@ impl Face {
             } else {
                 0.
             }
+    }
+
+    #[cfg(not(target_os = "ios"))]
+    fn edit_frame(&self) -> FaceEditFrame {
+        FaceEditFrame {
+            degrees: self.number_angle,
+        }
     }
 
     fn centered(&self, vertices: &[DVec3]) -> Self {
@@ -1537,6 +1567,75 @@ mod tests {
         die.faces[19].offset[0] = 4.;
         let error = format!("{:#}", die.solid().err().unwrap());
         assert!(error.contains("D20 face 20: Mark crosses the edge"));
+    }
+
+    #[test]
+    #[cfg(not(target_os = "ios"))]
+    fn face_preview_and_offsets_follow_the_upright_face() {
+        let mut die = Die::new(Kind::D20);
+        die.number_faces();
+        let blank = die.blank();
+        let index = 19;
+        let face = &blank.faces[index];
+        let frame = die.face_edit_frame(index);
+        assert!(frame.degrees.abs() > 10.);
+        let before = die.face_preview(index);
+        assert!(
+            before
+                .outline
+                .iter()
+                .zip(before.outline.iter().cycle().skip(1))
+                .any(|(a, b)| (a.y - b.y).abs() < 1e-8)
+        );
+
+        let move_primary = DVec2::new(0.75, -0.5);
+        die.faces[index].offset = frame.to_model(move_primary).to_array();
+        let profile = Manifold::cube(Vec3::new(2., 1., 1.), true);
+        let object = model::mesh_object("badge", profile).unwrap();
+        let Shape::Mesh(mesh) = object.shape else {
+            panic!("expected mesh");
+        };
+        let move_artwork = DVec2::new(-1.25, 0.75);
+        let mut artwork = AdditionalSvg::new(object.name, mesh);
+        artwork.offset = frame.to_model(move_artwork).to_array();
+        artwork.degrees = frame.degrees;
+        artwork.scale = 40.;
+        die.faces[index].additional_svg = Some(artwork);
+
+        let after = die.face_preview(index);
+        assert!(after.error.is_none());
+        assert_eq!(after.outline, before.outline);
+        let original = before.primary.iter().flatten();
+        let moved = after.primary.iter().flatten();
+        assert_ne!(before.primary.len(), 0);
+        assert_eq!(before.primary.len(), after.primary.len());
+        for (a, b) in original.zip(moved) {
+            assert!((*b - *a).abs_diff_eq(move_primary, 1e-8));
+        }
+
+        let span = 2. * face.radius * die.mark_size * 40. / 10_000.;
+        let half_extent = DVec2::new(span / 2., span / 4.);
+        let empty = (DVec2::splat(f64::INFINITY), DVec2::splat(f64::NEG_INFINITY));
+        let extend = |(min, max): (DVec2, DVec2), point| (min.min(point), max.max(point));
+        let check_bounds = |(min, max): (DVec2, DVec2)| {
+            assert!(min.abs_diff_eq(move_artwork - half_extent, 1e-8));
+            assert!(max.abs_diff_eq(move_artwork + half_extent, 1e-8));
+        };
+        check_bounds(after.additional.into_iter().flatten().fold(empty, extend));
+
+        let solid = die
+            .mark_solid(
+                &blank,
+                face,
+                &die.faces[index].additional_mark().unwrap(),
+                &BTreeSet::new(),
+            )
+            .unwrap();
+        let basis = face.basis().transpose();
+        let solid_points = triangles(&solid)
+            .flatten()
+            .map(|point| frame.to_editor((basis * (point - face.center)).truncate()));
+        check_bounds(solid_points.fold(empty, extend));
     }
 
     #[test]
