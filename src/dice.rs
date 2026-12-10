@@ -150,6 +150,26 @@ pub struct AdditionalSvg {
     pub name: String,
     pub mesh: Arc<Mesh>,
     pub offset: [f64; 2],
+    #[serde(default = "default_additional_svg_scale")]
+    pub scale: f64,
+    #[serde(default)]
+    pub degrees: f64,
+}
+
+fn default_additional_svg_scale() -> f64 {
+    25.
+}
+
+impl AdditionalSvg {
+    pub fn new(name: String, mesh: Arc<Mesh>) -> Self {
+        Self {
+            name,
+            mesh,
+            offset: [0.; 2],
+            scale: default_additional_svg_scale(),
+            degrees: 0.,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -199,7 +219,8 @@ impl FaceSettings {
                 mesh: Arc::clone(&art.mesh),
             },
             offset: art.offset,
-            scale: 25.,
+            scale: art.scale,
+            degrees: art.degrees,
             raised: self.raised,
             depth: self.depth,
             ..Self::default()
@@ -1158,11 +1179,7 @@ mod tests {
         let Shape::Mesh(mesh) = svg.shape else {
             panic!("expected mesh")
         };
-        die.faces[1].additional_svg = Some(AdditionalSvg {
-            name: svg.name,
-            mesh,
-            offset: [0.; 2],
-        });
+        die.faces[1].additional_svg = Some(AdditionalSvg::new(svg.name, mesh));
         die.faces[2].depth = Some(3.);
         die.faces[2].mark = Mark::Blank;
 
@@ -1523,22 +1540,32 @@ mod tests {
     }
 
     #[test]
-    fn additional_svg_preserves_the_primary_mark_and_round_trips() {
+    fn additional_svg_transforms_independently_and_round_trips() {
         let mut die = Die::new(Kind::D6);
         let face = 1;
         die.faces[face].mark = Mark::Text("2".into());
         let before = die.solid().unwrap().volume();
-        let profile = Manifold::cylinder(1., 1., 1., 16);
-        let object = model::mesh_object("dot", profile).unwrap();
+        let profile = Manifold::cube(Vec3::new(2., 1., 1.), true);
+        let object = model::mesh_object("badge", profile).unwrap();
         let Shape::Mesh(mesh) = object.shape else {
             panic!("expected mesh")
         };
-        die.faces[face].additional_svg = Some(AdditionalSvg {
-            name: object.name,
-            mesh,
-            offset: [3.5, 2.5],
-        });
+        let mut artwork = AdditionalSvg::new(object.name, mesh);
+        artwork.offset = [3.5, 2.5];
+        let mut legacy = serde_json::to_value(&artwork).unwrap();
+        let fields = legacy.as_object_mut().unwrap();
+        fields.remove("scale");
+        fields.remove("degrees");
+        let mut restored: AdditionalSvg = serde_json::from_value(legacy).unwrap();
+        assert_eq!(restored, artwork);
+        assert_eq!(restored.scale, 25.);
+        assert_eq!(restored.degrees, 0.);
+
+        restored.scale = 40.;
+        restored.degrees = 90.;
+        die.faces[face].additional_svg = Some(restored);
         assert!(die.solid().unwrap().volume() < before);
+        let span = die.size * die.mark_size * 40. / 10_000.;
 
         #[cfg(not(target_os = "ios"))]
         {
@@ -1549,6 +1576,7 @@ mod tests {
             let min = points.clone().fold(DVec2::splat(f64::INFINITY), DVec2::min);
             let max = points.fold(DVec2::splat(f64::NEG_INFINITY), DVec2::max);
             assert!(min.midpoint(max).abs_diff_eq(DVec2::new(3.5, 2.5), 1e-8));
+            assert!((max - min).abs_diff_eq(DVec2::new(span / 2., span), 1e-8));
         }
 
         let dir = tempfile::tempdir().unwrap();
@@ -1566,8 +1594,11 @@ mod tests {
 
         die.faces[face].mark = Mark::Blank;
         die.faces[face].raised = true;
-        assert!(die.solid().unwrap().volume() > die.size.powi(3));
-        die.faces[face].additional_svg.as_mut().unwrap().offset = [die.size, 0.];
+        die.faces[face].additional_svg.as_mut().unwrap().offset =
+            [die.size / 2. - span * 0.375, 0.];
+        let raised_volume = die.solid().unwrap().volume() - die.size.powi(3);
+        assert!((raised_volume - span * span / 2. * die.depth).abs() < 1e-8);
+        die.faces[face].additional_svg.as_mut().unwrap().degrees = 0.;
         let error = format!("{:#}", die.solid().err().unwrap());
         assert!(error.contains("additional SVG") && error.contains("crosses the edge"));
     }

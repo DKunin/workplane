@@ -45,7 +45,7 @@ Select a single die and click **Generate Blank** in its editor to add a separate
 
 ### Place an additional SVG
 
-Under **Additional SVG**, choose **Load SVG…** to add artwork alongside the primary mark. Set **X offset** and **Y offset** in millimeters from the physical face center. Positive X moves right and positive Y moves up in **Face preview**. Both marks share the **Engraved** or **Raised** setting and depth. **Replace…** keeps the position and **Remove** clears the additional graphic.
+Under **Additional SVG**, choose **Load SVG…** to add artwork alongside the primary mark. Set **Scale** independently of **Face scale**. It starts at **25%**, and you can click the number beside the slider to type a value above **200%**. **Rotation** turns the additional artwork around its own center. Set **X offset** and **Y offset** in millimeters from the physical face center. Positive X moves right and positive Y moves up in **Face preview**. Both marks share the **Engraved** or **Raised** setting and depth. **Replace…** keeps the scale, rotation, and offsets. **Remove** clears the additional graphic.
 
 ### Distinguish 6 and 9
 

@@ -8,6 +8,7 @@
 - The **Iso**, **Top**, **Front**, and **Bottom** views center on the selection while keeping the current zoom.
 - Dragging a die's height handle reuses its evaluated geometry, so engraved and raised marks resize smoothly.
 - Face edge checks use the shape of the engraving or raised mark, so empty space around the artwork no longer blocks Apply.
+- In the desktop face editor, **Additional SVG** has its own scale and rotation controls.
 
 ## 0.3.3 — 2026-12-05
 

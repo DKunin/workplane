@@ -506,11 +506,7 @@ fn load_face_svg() -> Result<Option<AdditionalSvg>> {
     let Shape::Mesh(mesh) = shape.shape else {
         anyhow::bail!("Face artwork could not be converted to a mesh");
     };
-    Ok(Some(AdditionalSvg {
-        name: shape.name,
-        mesh,
-        offset: [0.; 2],
-    }))
+    Ok(Some(AdditionalSvg::new(shape.name, mesh)))
 }
 
 fn additional_fields(
@@ -541,14 +537,26 @@ fn additional_fields(
         *artwork = None;
     }
     let result = import.map(|replacement| {
-        if let Some(mut replacement) = replacement {
+        if let Some(replacement) = replacement {
             if let Some(previous) = artwork {
-                replacement.offset = previous.offset;
+                previous.name = replacement.name;
+                previous.mesh = replacement.mesh;
+            } else {
+                *artwork = Some(replacement);
             }
-            *artwork = Some(replacement);
         }
     });
     if let Some(artwork) = artwork {
+        egui::Grid::new("additional_svg_transform")
+            .num_columns(2)
+            .show(ui, |ui| {
+                ui.label("Scale");
+                svg_scale_field(ui, &mut artwork.scale);
+                ui.end_row();
+                ui.label("Rotation");
+                ui.add(face_rotation_drag(&mut artwork.degrees));
+                ui.end_row();
+            });
         ui.columns(2, |columns| {
             for ((column, axis), value) in columns
                 .iter_mut()
@@ -683,6 +691,18 @@ fn svg_scale_slider(scale: &mut f64) -> egui::Slider<'_> {
         .suffix(" %")
 }
 
+fn svg_scale_field(ui: &mut egui::Ui, scale: &mut f64) {
+    ui.add(svg_scale_slider(scale))
+        .on_hover_text("Drag up to 200% or click the number to type a larger value.");
+}
+
+fn face_rotation_drag(degrees: &mut f64) -> egui::DragValue<'_> {
+    egui::DragValue::new(degrees)
+        .range(-180. ..=180.)
+        .speed(0.5)
+        .suffix("°")
+}
+
 fn face_fields(
     ui: &mut egui::Ui,
     face: &mut FaceSettings,
@@ -813,9 +833,7 @@ fn face_fields(
             if has_primary {
                 ui.label("Face scale");
                 if matches!(face.mark, Mark::Svg { .. }) {
-                    ui.add(svg_scale_slider(&mut face.scale)).on_hover_text(
-                        "Drag up to 200% or click the number to type a larger value.",
-                    );
+                    svg_scale_field(ui, &mut face.scale);
                 } else {
                     ui.add(
                         egui::DragValue::new(&mut face.scale)
@@ -830,12 +848,7 @@ fn face_fields(
                 } else {
                     "Rotation"
                 });
-                ui.add(
-                    egui::DragValue::new(&mut face.degrees)
-                        .range(-180. ..=180.)
-                        .speed(0.5)
-                        .suffix("°"),
-                );
+                ui.add(face_rotation_drag(&mut face.degrees));
                 ui.end_row();
                 for (label, value) in ["Horizontal offset", "Vertical offset"]
                     .into_iter()
