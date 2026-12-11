@@ -10,6 +10,7 @@
 - Face edge checks use the shape of the engraving or raised mark, so empty space around the artwork no longer blocks Apply.
 - In the desktop face editor, **Additional SVG** has its own scale and rotation controls.
 - The desktop face preview and placement controls use the face's upright orientation for numbers and SVGs.
+- **SVG for all faces** adds shared artwork to a die. Each face can use, override, or hide it. Existing face SVGs stay as overrides.
 
 ## 0.3.3 — 2026-12-05
 

@@ -8,7 +8,7 @@ use rfd::FileDialog;
 use crate::{
     dice::{
         AdditionalSvg, CRYSTAL_BODY_RANGE, CRYSTAL_POINT_RANGE, Die, FaceEditFrame, FacePreview,
-        FaceSettings, Indicator, Kind, Mark,
+        FaceSvgMode, Indicator, Kind, Mark,
     },
     lettering::{CustomFont, TextFont},
     model::Shape,
@@ -91,24 +91,25 @@ impl DiceDialog {
                 .max_height((ctx.screen_rect().height() - 150.).max(200.))
                 .show(ui, |ui| {
                     ui.checkbox(&mut self.preview, "Live preview");
-                    self.settings(ui, fonts);
-                    ui.horizontal(|ui| {
-                        if ui
-                            .button("Auto-number")
-                            .on_hover_text(
-                                "Use RPG layouts. D10 and D00 numbers point toward a tip.",
-                            )
-                            .clicked()
-                        {
-                            for (_, die) in &mut self.items {
-                                die.number_faces();
-                            }
-                            self.error = None;
+                    let shared = if side_by_side {
+                        ui.columns(2, |columns| {
+                            self.die_controls(&mut columns[0], fonts, &mut action);
+                            shared_svg_fields(&mut columns[1], &mut self.items[0].1.shared_svg)
+                        })
+                    } else {
+                        self.die_controls(ui, fonts, &mut action);
+                        if single {
+                            ui.separator();
+                            shared_svg_fields(ui, &mut self.items[0].1.shared_svg)
+                        } else {
+                            Ok(false)
                         }
-                        if single && ui.button("Generate Blank").clicked() {
-                            action = Action::GenerateBlank;
-                        }
-                    });
+                    };
+                    match shared {
+                        Ok(true) => self.error = None,
+                        Err(error) => self.error = Some(format!("{error:#}")),
+                        Ok(false) => {}
+                    }
                     if single {
                         ui.separator();
                         let die = &mut self.items[0].1;
@@ -153,10 +154,12 @@ impl DiceDialog {
                             );
                             first.and(second)
                         };
-                        if let Err(error) = result {
-                            self.error = Some(format!("{error:#}"));
-                        } else if before != die.faces[self.face] {
-                            self.error = None;
+                        match result {
+                            Err(error) => self.error = Some(format!("{error:#}")),
+                            Ok(changed) if changed || before != die.faces[self.face] => {
+                                self.error = None;
+                            }
+                            Ok(_) => {}
                         }
                     }
                 });
@@ -207,6 +210,25 @@ impl DiceDialog {
 
     pub fn set_blank_result(&mut self, result: Result<()>) {
         self.error = result.err().map(|error| format!("{error:#}"));
+    }
+
+    fn die_controls(&mut self, ui: &mut egui::Ui, fonts: &[Arc<CustomFont>], action: &mut Action) {
+        self.settings(ui, fonts);
+        ui.horizontal(|ui| {
+            if ui
+                .button("Auto-number")
+                .on_hover_text("Use RPG layouts. D10 and D00 numbers point toward a tip.")
+                .clicked()
+            {
+                for (_, die) in &mut self.items {
+                    die.number_faces();
+                }
+                self.error = None;
+            }
+            if self.items.len() == 1 && ui.button("Generate Blank").clicked() {
+                *action = Action::GenerateBlank;
+            }
+        });
     }
 
     fn settings(&mut self, ui: &mut egui::Ui, fonts: &[Arc<CustomFont>]) {
@@ -478,15 +500,8 @@ fn primary_fields(
     frame: FaceEditFrame,
     fonts: &[Arc<CustomFont>],
 ) -> Result<()> {
-    let result = face_fields(
-        ui,
-        &mut die.faces[index],
-        &die.font,
-        die.depth,
-        die.size,
-        frame,
-        fonts,
-    );
+    let has_additional = die.face_has_additional_svg(index);
+    let result = face_fields(ui, die, index, frame, has_additional, fonts);
     let mut bumper = die.faces[index].bumper;
     if ui
         .checkbox(&mut bumper, "Bumper around this face")
@@ -519,44 +534,53 @@ fn load_face_svg() -> Result<Option<AdditionalSvg>> {
     Ok(Some(AdditionalSvg::new(shape.name, mesh)))
 }
 
-fn additional_fields(
+fn shared_svg_fields(ui: &mut egui::Ui, artwork: &mut Option<AdditionalSvg>) -> Result<bool> {
+    ui.heading("SVG for all faces");
+    let before = artwork.clone();
+    ui.push_id("shared_svg", |ui| {
+        svg_fields(ui, artwork, FaceEditFrame { degrees: 0. }, true)
+    })
+    .inner?;
+    Ok(*artwork != before)
+}
+
+fn svg_fields(
     ui: &mut egui::Ui,
-    die: &mut Die,
-    index: usize,
+    artwork: &mut Option<AdditionalSvg>,
     frame: FaceEditFrame,
-    cache: &mut Option<(usize, Die, FacePreview)>,
-) -> Result<()> {
-    ui.heading("Additional SVG");
-    let artwork = &mut die.faces[index].additional_svg;
+    removable: bool,
+) -> Result<bool> {
     let mut load = false;
     let mut remove = false;
     ui.horizontal(|ui| {
         if let Some(artwork) = artwork {
             let name = format!("{}.svg", artwork.name);
-            let filename_width = (ui.available_width() - 150.).max(60.);
+            let button_width = if removable { 150. } else { 82. };
+            let filename_width = (ui.available_width() - button_width).max(60.);
             ui.add_sized([filename_width, 0.], egui::Label::new(&name).truncate())
                 .on_hover_text(&name);
             load = ui.button("Replace…").clicked();
-            remove = ui.button("Remove").clicked();
+            remove = removable && ui.button("Remove").clicked();
         } else {
             load = ui.button("Load SVG…").clicked();
         }
     });
     let import = if load { load_face_svg() } else { Ok(None) };
-    let imported = matches!(&import, Ok(Some(_)));
     if remove {
         *artwork = None;
     }
     let result = import.map(|replacement| {
-        if let Some(mut replacement) = replacement {
-            if let Some(previous) = artwork {
-                previous.name = replacement.name;
-                previous.mesh = replacement.mesh;
-            } else {
-                replacement.degrees = frame.degrees;
-                *artwork = Some(replacement);
-            }
+        let Some(mut replacement) = replacement else {
+            return false;
+        };
+        if let Some(previous) = artwork {
+            previous.name = replacement.name;
+            previous.mesh = replacement.mesh;
+        } else {
+            replacement.degrees = frame.degrees;
+            *artwork = Some(replacement);
         }
+        true
     });
     if let Some(artwork) = artwork {
         egui::Grid::new("additional_svg_transform")
@@ -585,9 +609,61 @@ fn additional_fields(
             artwork.offset = frame.to_model(offset.into()).to_array();
         }
     }
-    let offset = artwork
-        .as_ref()
-        .map(|art| frame.to_editor(art.offset.into()));
+    result
+}
+
+fn additional_fields(
+    ui: &mut egui::Ui,
+    die: &mut Die,
+    index: usize,
+    frame: FaceEditFrame,
+    cache: &mut Option<(usize, Die, FacePreview)>,
+) -> Result<bool> {
+    ui.heading("Additional SVG");
+    let previous_mode = die.face_svg_mode(index);
+    let mut mode = previous_mode;
+    ui.horizontal(|ui| {
+        ui.selectable_value(&mut mode, FaceSvgMode::UseShared, "Use shared");
+        ui.selectable_value(&mut mode, FaceSvgMode::Override, "Override");
+        ui.selectable_value(&mut mode, FaceSvgMode::Hide, "Hide");
+    });
+    let mut changed = mode != previous_mode;
+    if changed {
+        die.set_face_svg_mode(index, mode);
+    }
+    let override_index = die.face_svg_override_index(index);
+    let result = ui
+        .push_id("face_svg", |ui| match mode {
+            FaceSvgMode::UseShared => {
+                if let Some(shared) = &die.shared_svg {
+                    let name = format!("{}.svg", shared.name);
+                    ui.add(egui::Label::new(&name).truncate())
+                        .on_hover_text(&name);
+                    Ok(false)
+                } else if override_index.is_none() {
+                    let mut artwork = None;
+                    let result = svg_fields(ui, &mut artwork, frame, false);
+                    if artwork.is_some() {
+                        die.set_face_svg_mode(index, FaceSvgMode::Override);
+                        die.faces[index].additional_svg = artwork;
+                        changed = true;
+                    }
+                    result
+                } else {
+                    Ok(false)
+                }
+            }
+            FaceSvgMode::Override => {
+                let artwork = &mut die.faces[override_index.unwrap_or(index)].additional_svg;
+                let before = artwork.clone();
+                let result = svg_fields(ui, artwork, frame, false);
+                changed |= *artwork != before;
+                result
+            }
+            FaceSvgMode::Hide => Ok(false),
+        })
+        .inner;
+    let imported = matches!(result, Ok(true));
     ui.label("Face preview");
     let entering_face = cache.as_ref().is_none_or(|(face, _, _)| *face != index);
     if cache
@@ -597,19 +673,21 @@ fn additional_fields(
         *cache = Some((index, die.clone(), die.face_preview(index)));
     }
     if let Some((_, _, preview)) = cache {
-        draw_face_preview(ui, preview, offset);
+        draw_face_preview(ui, preview);
         let origin = ui.weak("(0, 0) is the face center");
-        if offset.is_some() && (imported || entering_face) {
+        if preview.additional_offset.is_some()
+            && (imported || entering_face && mode == FaceSvgMode::Override)
+        {
             origin.scroll_to_me(Some(egui::Align::BOTTOM));
         }
         if let Some(error) = &preview.error {
             ui.colored_label(egui::Color32::LIGHT_RED, error);
         }
     }
-    result
+    result.map(|_| changed)
 }
 
-fn draw_face_preview(ui: &mut egui::Ui, preview: &FacePreview, offset: Option<DVec2>) {
+fn draw_face_preview(ui: &mut egui::Ui, preview: &FacePreview) {
     let (rect, painter) =
         ui.allocate_painter(egui::vec2(ui.available_width(), 196.), egui::Sense::hover());
     let visuals = ui.visuals();
@@ -653,7 +731,9 @@ fn draw_face_preview(ui: &mut egui::Ui, preview: &FacePreview, offset: Option<DV
         painter.text(tip, align, label, egui::FontId::monospace(11.), weak);
     }
     let accent = egui::Color32::from_rgb(79, 181, 149);
-    if let Some(offset) = offset.filter(|offset| offset.is_finite())
+    if let Some(offset) = preview
+        .additional_offset
+        .filter(|offset| offset.is_finite())
         && area.contains(point(offset))
     {
         let target = point(offset);
@@ -738,13 +818,14 @@ fn face_offset_drag(value: &mut f64, limit: f64) -> egui::DragValue<'_> {
 
 fn face_fields(
     ui: &mut egui::Ui,
-    face: &mut FaceSettings,
-    die_font: &TextFont,
-    die_depth: f64,
-    die_size: f64,
+    die: &mut Die,
+    index: usize,
     frame: FaceEditFrame,
+    has_additional: bool,
     fonts: &[Arc<CustomFont>],
 ) -> Result<()> {
+    let (die_font, die_depth, die_size) = (&die.font, die.depth, die.size);
+    let face = &mut die.faces[index];
     let was_blank = matches!(face.mark, Mark::Blank);
     let initial = if face.align_to_tip { 0. } else { frame.degrees };
     let mut import = false;
@@ -787,7 +868,7 @@ fn face_fields(
         Mark::Blank => {}
     }
     let has_primary = !matches!(face.mark, Mark::Blank);
-    if has_primary || face.additional_svg.is_some() {
+    if has_primary || has_additional {
         ui.horizontal(|ui| {
             ui.selectable_value(&mut face.raised, false, "Engraved");
             ui.selectable_value(&mut face.raised, true, "Raised");

@@ -172,6 +172,13 @@ impl AdditionalSvg {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FaceSvgMode {
+    UseShared,
+    Override,
+    Hide,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FaceSettings {
     pub mark: Mark,
@@ -190,6 +197,8 @@ pub struct FaceSettings {
     pub orientation: OrientationMark,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub additional_svg: Option<AdditionalSvg>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    additional_svg_mode: Option<FaceSvgMode>,
 }
 
 impl Default for FaceSettings {
@@ -206,14 +215,14 @@ impl Default for FaceSettings {
             depth: None,
             orientation: OrientationMark::default(),
             additional_svg: None,
+            additional_svg_mode: None,
         }
     }
 }
 
 impl FaceSettings {
-    fn additional_mark(&self) -> Option<Self> {
-        let art = self.additional_svg.as_ref()?;
-        Some(Self {
+    fn additional_mark(&self, art: &AdditionalSvg) -> Self {
+        Self {
             mark: Mark::Svg {
                 name: art.name.clone(),
                 mesh: Arc::clone(&art.mesh),
@@ -224,7 +233,7 @@ impl FaceSettings {
             raised: self.raised,
             depth: self.depth,
             ..Self::default()
-        })
+        }
     }
 }
 
@@ -244,6 +253,8 @@ pub struct Die {
     pub crystal_point_length: f64,
     #[serde(default)]
     pub length_modifier: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_svg: Option<AdditionalSvg>,
     pub faces: Vec<FaceSettings>,
 }
 
@@ -279,23 +290,28 @@ pub struct FacePreview {
     pub outline: Vec<DVec2>,
     pub primary: Vec<[DVec2; 3]>,
     pub additional: Vec<[DVec2; 3]>,
+    pub additional_offset: Option<DVec2>,
     pub error: Option<String>,
 }
 
-#[cfg(not(target_os = "ios"))]
 #[derive(Clone, Copy)]
 pub struct FaceEditFrame {
     pub degrees: f64,
 }
 
-#[cfg(not(target_os = "ios"))]
 impl FaceEditFrame {
+    #[cfg(not(target_os = "ios"))]
     pub fn to_editor(self, point: DVec2) -> DVec2 {
         point.rotate(DVec2::from_angle(-self.degrees.to_radians()))
     }
 
     pub fn to_model(self, point: DVec2) -> DVec2 {
         point.rotate(DVec2::from_angle(self.degrees.to_radians()))
+    }
+
+    fn place(self, degrees: &mut f64, offset: &mut [f64; 2]) {
+        *degrees += self.degrees;
+        *offset = self.to_model((*offset).into()).to_array();
     }
 }
 
@@ -316,6 +332,7 @@ impl Die {
             crystal_body_length: default_body_length(),
             crystal_point_length: default_point_length(),
             length_modifier: None,
+            shared_svg: None,
             faces: vec![FaceSettings::default(); kind.face_count()],
         }
     }
@@ -341,6 +358,68 @@ impl Die {
         let count = self.kind.physical_face_count();
         for face in self.faces.iter_mut().skip(index % count).step_by(count) {
             face.bumper = enabled;
+        }
+    }
+
+    pub fn face_svg_override_index(&self, index: usize) -> Option<usize> {
+        let count = self.kind.physical_face_count();
+        if self.faces[index].additional_svg.is_some() {
+            return Some(index);
+        }
+        (index % count..self.faces.len())
+            .step_by(count)
+            .find(|&slot| self.faces[slot].additional_svg.is_some())
+    }
+
+    pub fn face_svg_mode(&self, index: usize) -> FaceSvgMode {
+        let first = index % self.kind.physical_face_count();
+        // Older projects only store slot artwork. Any such artwork overrides the shared SVG.
+        self.faces[first].additional_svg_mode.unwrap_or_else(|| {
+            if self.face_svg_override_index(index).is_some() {
+                FaceSvgMode::Override
+            } else {
+                FaceSvgMode::UseShared
+            }
+        })
+    }
+
+    #[cfg(not(target_os = "ios"))]
+    pub fn set_face_svg_mode(&mut self, index: usize, mode: FaceSvgMode) {
+        let first = index % self.kind.physical_face_count();
+        if mode == FaceSvgMode::Override
+            && self.face_svg_override_index(index).is_none()
+            && let Some(mut artwork) = self.shared_svg.clone()
+        {
+            self.face_edit_frame(first)
+                .place(&mut artwork.degrees, &mut artwork.offset);
+            self.faces[index].additional_svg = Some(artwork);
+        }
+        self.faces[first].additional_svg_mode = Some(mode);
+    }
+
+    fn additional_mark(&self, index: usize, face: &Face) -> Option<FaceSettings> {
+        let settings = &self.faces[index];
+        match self.face_svg_mode(index) {
+            FaceSvgMode::UseShared if index < self.kind.physical_face_count() => {
+                let mut mark = settings.additional_mark(self.shared_svg.as_ref()?);
+                face.edit_frame().place(&mut mark.degrees, &mut mark.offset);
+                Some(mark)
+            }
+            FaceSvgMode::Override => {
+                Some(settings.additional_mark(settings.additional_svg.as_ref()?))
+            }
+            _ => None,
+        }
+    }
+
+    #[cfg(not(target_os = "ios"))]
+    pub fn face_has_additional_svg(&self, index: usize) -> bool {
+        match self.face_svg_mode(index) {
+            FaceSvgMode::UseShared => {
+                index < self.kind.physical_face_count() && self.shared_svg.is_some()
+            }
+            FaceSvgMode::Override => self.faces[index].additional_svg.is_some(),
+            FaceSvgMode::Hide => false,
         }
     }
 
@@ -431,6 +510,7 @@ impl Die {
                 .collect(),
             primary: Vec::new(),
             additional: Vec::new(),
+            additional_offset: None,
             error: None,
         };
         let mut add = |face: &Face, settings: &FaceSettings, mesh: &mut Vec<_>| match self
@@ -452,12 +532,20 @@ impl Die {
             }
         };
         let count = self.kind.physical_face_count();
+        let guide = match self.face_svg_mode(index) {
+            FaceSvgMode::Override => self.face_svg_override_index(index),
+            FaceSvgMode::UseShared => Some(index % count),
+            FaceSvgMode::Hide => None,
+        };
         for i in (index % count..self.faces.len()).step_by(count) {
             let settings = &self.faces[i];
             if !matches!(settings.mark, Mark::Blank) {
                 add(&blank.faces[i], settings, &mut preview.primary);
             }
-            if let Some(art) = settings.additional_mark() {
+            if let Some(art) = self.additional_mark(i, &blank.faces[i]) {
+                if guide == Some(i) {
+                    preview.additional_offset = Some(frame.to_editor(art.offset.into()));
+                }
                 add(&face, &art, &mut preview.additional);
             }
         }
@@ -544,9 +632,10 @@ impl Die {
         ensure!(!points.is_empty(), "Die body is empty");
         let center = points.iter().sum::<DVec3>() / points.len() as f64;
         let mut scale: f64 = 1.;
-        for (face, settings) in blank.faces.iter().zip(&self.faces) {
+        for (index, (face, settings)) in blank.faces.iter().zip(&self.faces).enumerate() {
             if settings.raised
-                || (matches!(settings.mark, Mark::Blank) && settings.additional_svg.is_none())
+                || (matches!(settings.mark, Mark::Blank)
+                    && self.additional_mark(index, face).is_none())
             {
                 continue;
             }
@@ -603,7 +692,7 @@ impl Die {
                 add_mark(face, settings)
                     .with_context(|| format!("{} face {}", self.kind.name(), index + 1))?;
             }
-            if let Some(art) = settings.additional_mark() {
+            if let Some(art) = self.additional_mark(index, face) {
                 add_mark(&face.centered(&blank.vertices), &art).with_context(|| {
                     format!("{} face {} additional SVG", self.kind.name(), index + 1)
                 })?;
@@ -944,7 +1033,6 @@ impl Face {
             }
     }
 
-    #[cfg(not(target_os = "ios"))]
     fn edit_frame(&self) -> FaceEditFrame {
         FaceEditFrame {
             degrees: self.number_angle,
@@ -1627,7 +1715,7 @@ mod tests {
             .mark_solid(
                 &blank,
                 face,
-                &die.faces[index].additional_mark().unwrap(),
+                &die.additional_mark(index, face).unwrap(),
                 &BTreeSet::new(),
             )
             .unwrap();
@@ -1700,5 +1788,101 @@ mod tests {
         die.faces[face].additional_svg.as_mut().unwrap().degrees = 0.;
         let error = format!("{:#}", die.solid().err().unwrap());
         assert!(error.contains("additional SVG") && error.contains("crosses the edge"));
+    }
+
+    #[test]
+    #[cfg(not(target_os = "ios"))]
+    fn shared_svg_round_trips_with_legacy_overrides_and_hidden_faces() {
+        let mut die = Die::new(Kind::D20);
+        let shape = model::mesh_object("linework", Manifold::cube(Vec3::new(2., 1., 1.), true))
+            .unwrap()
+            .shape;
+        let Shape::Mesh(mesh) = shape else {
+            panic!("expected mesh");
+        };
+        let mut legacy = AdditionalSvg::new("legacy".into(), Arc::clone(&mesh));
+        legacy.degrees = 14.;
+        legacy.offset = [0.2, 0.1];
+        die.faces[0].additional_svg = Some(legacy.clone());
+        let saved = serde_json::to_value(&die).unwrap();
+        assert!(saved.get("shared_svg").is_none());
+        assert!(saved["faces"][0].get("additional_svg_mode").is_none());
+        let mut die: Die = serde_json::from_value(saved).unwrap();
+        assert_eq!(die.face_svg_mode(0), FaceSvgMode::Override);
+        assert_eq!(die.faces[0].additional_svg.as_ref(), Some(&legacy));
+
+        let mut shared = AdditionalSvg::new("shared".into(), mesh);
+        shared.degrees = 12.;
+        shared.offset = [-0.5, 0.25];
+        die.shared_svg = Some(shared.clone());
+        let blank = die.blank();
+        let preview = die.face_preview(1);
+        for (index, face) in blank.faces.iter().enumerate().skip(1) {
+            let mark = die.additional_mark(index, face).unwrap();
+            assert!((mark.degrees - face.number_angle - shared.degrees).abs() < 1e-8);
+            assert!(
+                face.edit_frame()
+                    .to_editor(mark.offset.into())
+                    .abs_diff_eq(shared.offset.into(), 1e-8)
+            );
+        }
+        assert_eq!(
+            die.additional_mark(0, &blank.faces[0]).unwrap().offset,
+            legacy.offset
+        );
+        die.set_face_svg_mode(1, FaceSvgMode::Override);
+        assert_eq!(die.face_preview(1).additional, preview.additional);
+        die.faces[1].additional_svg.as_mut().unwrap().scale = 40.;
+        die.faces[2].mark = Mark::Text("3".into());
+        die.set_face_svg_mode(2, FaceSvgMode::Hide);
+        die.set_face_svg_mode(0, FaceSvgMode::UseShared);
+        die.set_face_svg_mode(0, FaceSvgMode::Override);
+        assert_eq!(die.faces[0].additional_svg.as_ref(), Some(&legacy));
+        let hidden = die.face_preview(2);
+        assert!(hidden.additional.is_empty());
+        assert!(!hidden.primary.is_empty());
+        assert_eq!(die.additional_mark(1, &blank.faces[1]).unwrap().scale, 40.);
+        assert_eq!(
+            die.additional_mark(3, &blank.faces[3]).unwrap().scale,
+            shared.scale
+        );
+        assert!(die.fitted_blank().unwrap().volume() < die.unmarked_body(&blank).volume());
+
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("shared.workplane");
+        let stl = dir.path().join("shared.stl");
+        let mut scene = Scene::default();
+        scene.objects.push(Object::new(Shape::Die(die), [0.; 3]));
+        model::save(&scene, &project).unwrap();
+        let reopened = model::open(&project).unwrap();
+        assert_eq!(scene, reopened);
+        model::export(&reopened, &stl).unwrap();
+        model::import(&stl).unwrap();
+    }
+
+    #[test]
+    #[cfg(not(target_os = "ios"))]
+    fn shared_svg_is_placed_once_per_physical_face() {
+        for kind in [Kind::D3, Kind::D4] {
+            let mut die = Die::new(kind);
+            let object =
+                model::mesh_object("badge", Manifold::cube(Vec3::new(2., 1., 1.), true)).unwrap();
+            let Shape::Mesh(mesh) = object.shape else {
+                panic!("expected mesh");
+            };
+            die.shared_svg = Some(AdditionalSvg::new(object.name, mesh));
+            let count = kind.physical_face_count();
+            let blank = die.blank();
+            for (index, face) in blank.faces.iter().enumerate() {
+                assert_eq!(die.additional_mark(index, face).is_some(), index < count);
+                assert_eq!(die.face_preview(index).additional.len(), 2);
+            }
+            assert!(die.solid().is_ok());
+
+            die.set_face_svg_mode(count, FaceSvgMode::Hide);
+            assert!(die.face_preview(0).additional.is_empty());
+            assert!(die.face_preview(count).additional.is_empty());
+            assert_eq!(die.face_preview(1).additional.len(), 2);
+        }
     }
 }

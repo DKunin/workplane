@@ -43,9 +43,15 @@ Select a single die and click **Generate Blank** in its editor to add a separate
 4. Start with **Face scale** at **100%**. For an SVG, click the value beside the slider to type a scale above **200%**. The desktop **Face preview** shows the face in its upright orientation. **Rotation** starts at 0° for new marks and measures the turn from that orientation. **Horizontal offset** and **Vertical offset** move the primary mark along the preview axes. Workplane checks the shape of the mark and reserves clearance for rounded edges and bumpers. If it reports that a mark crosses an edge, reduce its scale or move it toward the center. Check that thin parts of the artwork remain printable in your slicer.
 5. For a different font on one text face, use **Face font**. **Use die font** restores inheritance. Selecting a font under **Font for all text faces** clears individual overrides. To add a font, open **File → Manage Fonts… → Add font…** and choose a `.ttf` or `.otf` file. Projects retain the fonts already assigned to marks and the geometry from face SVGs.
 
-### Place an additional SVG
+### Add an SVG to every face
 
-Under **Additional SVG**, choose **Load SVG…** to add artwork alongside the primary mark. Set **Scale** independently of **Face scale**. It starts at **25%**, and you can click the number beside the slider to type a value above **200%**. **Rotation** turns the additional artwork around its own center, starting from the same upright orientation as the primary mark. Set **X offset** and **Y offset** in millimeters from the physical face center. Positive X moves right and positive Y moves up in **Face preview**. Both marks share the **Engraved** or **Raised** setting and depth. **Replace…** keeps the scale, rotation, and offsets. **Remove** clears the additional graphic.
+In the desktop **Edit die** dialog, choose **SVG for all faces → Load SVG…**. Set a shared scale, rotation, and X/Y offset. The SVG appears alongside the primary marks on faces set to **Use shared**, once per physical face.
+
+### Override an additional SVG
+
+Select a face and use **Additional SVG** to choose **Use shared**, **Override**, or **Hide**. **Override** starts from the shared SVG when available. Edit its placement or choose **Replace…** to use a different file while keeping the placement. Existing face-specific SVGs are overrides. **Hide** suppresses the additional SVG on that face and keeps its override available. If there is no shared SVG, you can load one for the selected face from this section.
+
+Set **Scale** independently of **Face scale**. Newly loaded SVGs start at **25%**. Click the value beside the slider to type a scale above **200%**. Rotation is measured from the upright face orientation. Offsets are measured in millimeters from the physical face center. Positive X moves right and positive Y moves up in **Face preview**. Both marks share the **Engraved** or **Raised** setting and depth.
 
 ### Distinguish 6 and 9
 
