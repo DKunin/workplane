@@ -29,7 +29,7 @@ Dice creation, font outlines, and STL export all run locally. The guide uses the
 | D10 and D00 | **Size** is the long edge. D10 reads 0–9. D00 is the percentile die (D100), with 00–90 in tens. Raise **Length modifier** to make the die pointier while keeping the long edge fixed. At 16 mm the defaults are 10 for D10 and 0 for D00. |
 | D16 | **Size** is the long edge. |
 
-**Auto-number** uses the PolyDiceGenerator layouts. It replaces existing face content and resets its rotation and position offsets, so run it before adding custom labels or artwork. On D10 and D00, the top of each auto-numbered mark points toward the tip of its face as you change the length modifier. Use **Rotation** to turn it relative to that direction.
+**Auto-number** uses the PolyDiceGenerator layouts. It replaces existing face content and resets its rotation and position offsets, so run it before adding custom labels or artwork. On D20, each number points toward the same face corner as in the PolyDiceGenerator reference die. On D10 and D00, the top of each auto-numbered mark points toward the tip of its face as you change the length modifier. Use **Rotation** to turn it relative to that direction.
 
 To edit several dice at once, Shift-click them and choose **Edit dice…**. The dialog offers common settings and **Auto-number** for the selection. Select one die to edit its faces.
 

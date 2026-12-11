@@ -11,6 +11,7 @@
 - In the desktop face editor, **Additional SVG** has its own scale and rotation controls.
 - The desktop face preview and placement controls use the face's upright orientation for numbers and SVGs.
 - **SVG for all faces** adds shared artwork to a die. Each face can use, override, or hide it. Existing face SVGs stay as overrides.
+- **Auto-number** on D20 matches all 20 number orientations in the PolyDiceGenerator reference die.
 
 ## 0.3.3 — 2026-12-05
 

@@ -276,6 +276,7 @@ struct Face {
     normal: DVec3,
     radius: f64,
     number_angle: f64,
+    reference_number_angle: Option<f64>,
     text_scale: f64,
 }
 
@@ -390,7 +391,8 @@ impl Die {
             && self.face_svg_override_index(index).is_none()
             && let Some(mut artwork) = self.shared_svg.clone()
         {
-            self.face_edit_frame(first)
+            self.blank().faces[first]
+                .edit_frame(false)
                 .place(&mut artwork.degrees, &mut artwork.offset);
             self.faces[index].additional_svg = Some(artwork);
         }
@@ -402,7 +404,8 @@ impl Die {
         match self.face_svg_mode(index) {
             FaceSvgMode::UseShared if index < self.kind.physical_face_count() => {
                 let mut mark = settings.additional_mark(self.shared_svg.as_ref()?);
-                face.edit_frame().place(&mut mark.degrees, &mut mark.offset);
+                face.edit_frame(false)
+                    .place(&mut mark.degrees, &mut mark.offset);
                 Some(mark)
             }
             FaceSvgMode::Override => {
@@ -440,7 +443,7 @@ impl Die {
             .zip(labels.split_whitespace())
         {
             settings.mark = Mark::Text(number.into());
-            settings.align_to_tip = self.kind.has_length_modifier();
+            settings.align_to_tip = self.kind.has_length_modifier() || self.kind == Kind::D20;
             settings.degrees = if settings.align_to_tip {
                 0.
             } else {
@@ -492,14 +495,14 @@ impl Die {
 
     #[cfg(not(target_os = "ios"))]
     pub fn face_edit_frame(&self, index: usize) -> FaceEditFrame {
-        self.blank().faces[index].edit_frame()
+        self.blank().faces[index].edit_frame(self.faces[index].align_to_tip)
     }
 
     #[cfg(not(target_os = "ios"))]
     pub fn face_preview(&self, index: usize) -> FacePreview {
         let blank = self.blank();
         let face = blank.faces[index].centered(&blank.vertices);
-        let frame = face.edit_frame();
+        let frame = face.edit_frame(self.faces[index].align_to_tip);
         let basis = face.basis().transpose();
         let local = |point: DVec3| frame.to_editor((basis * (point - face.center)).truncate());
         let mut preview = FacePreview {
@@ -907,7 +910,12 @@ impl Die {
             .into_iter()
             .map(|indices| Face::new(indices, &vertices))
             .collect();
-        if self.kind.has_length_modifier() {
+        if self.kind == Kind::D20 {
+            for (face, tip) in faces.iter_mut().zip(presets::D20_NUMBER_TIPS) {
+                let up = vertices[tip] - face.center;
+                face.reference_number_angle = Some(face.angle(up.cross(face.normal)));
+            }
+        } else if self.kind.has_length_modifier() {
             for face in &mut faces {
                 let tip = face
                     .indices
@@ -1013,6 +1021,7 @@ impl Face {
             normal,
             radius,
             number_angle: 0.,
+            reference_number_angle: None,
             text_scale: 1.,
         };
         let right = face.basis().x_axis;
@@ -1027,15 +1036,19 @@ impl Face {
     fn mark_angle(&self, settings: &FaceSettings) -> f64 {
         settings.degrees
             + if settings.align_to_tip {
-                self.number_angle
+                self.edit_frame(true).degrees
             } else {
                 0.
             }
     }
 
-    fn edit_frame(&self) -> FaceEditFrame {
+    fn edit_frame(&self, align_to_tip: bool) -> FaceEditFrame {
         FaceEditFrame {
-            degrees: self.number_angle,
+            degrees: if align_to_tip {
+                self.reference_number_angle.unwrap_or(self.number_angle)
+            } else {
+                self.number_angle
+            },
         }
     }
 
@@ -1373,8 +1386,46 @@ mod tests {
     }
 
     #[test]
+    fn d20_numbers_point_away_from_the_reference_base_edges() {
+        // For each number from 1 to 20, the neighbor across its baseline in the reference STL.
+        let below = [
+            13, 20, 19, 14, 13, 14, 1, 20, 19, 8, 13, 2, 1, 20, 7, 8, 7, 2, 1, 8,
+        ];
+        let mut die = Die::new(Kind::D20);
+        let blank = die.blank();
+        let vertices = &blank.vertices;
+        die.number_faces();
+        for (face, settings) in blank.faces.iter().zip(&die.faces) {
+            let Mark::Text(number) = &settings.mark else {
+                panic!("expected an auto-numbered face");
+            };
+            let neighbor = below[number.parse::<usize>().unwrap() - 1].to_string();
+            let neighbor_index = die
+                .faces
+                .iter()
+                .position(
+                    |settings| matches!(&settings.mark, Mark::Text(text) if text == &neighbor),
+                )
+                .unwrap();
+            let edge: Vec<_> = face
+                .indices
+                .iter()
+                .copied()
+                .filter(|corner| blank.faces[neighbor_index].indices.contains(corner))
+                .collect();
+            assert_eq!(edge.len(), 2, "face {number} should border {neighbor}");
+            let expected_up =
+                (face.center - vertices[edge[0]].midpoint(vertices[edge[1]])).normalize();
+            let actual_up = face.basis()
+                * DMat3::from_rotation_z(face.mark_angle(settings).to_radians())
+                * DVec3::Y;
+            assert!(actual_up.dot(expected_up) > 0.999_999, "face {number}");
+        }
+    }
+
+    #[test]
     fn older_dice_keep_their_shape_and_manual_number_rotation() {
-        for kind in [Kind::D4Crystal, Kind::D10, Kind::D00] {
+        for kind in [Kind::D4Crystal, Kind::D10, Kind::D00, Kind::D20] {
             let mut die = Die::new(kind);
             die.size *= 1.25;
             die.faces[0].degrees = 32.;
@@ -1821,7 +1872,7 @@ mod tests {
             let mark = die.additional_mark(index, face).unwrap();
             assert!((mark.degrees - face.number_angle - shared.degrees).abs() < 1e-8);
             assert!(
-                face.edit_frame()
+                face.edit_frame(false)
                     .to_editor(mark.offset.into())
                     .abs_diff_eq(shared.offset.into(), 1e-8)
             );
