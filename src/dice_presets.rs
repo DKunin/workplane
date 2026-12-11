@@ -5,10 +5,16 @@ use super::Kind;
 
 pub(super) type Geometry = (Vec<glam::DVec3>, Vec<Vec<usize>>);
 
-// Face corner toward the top of each glyph, in Workplane icosahedron face order.
-// Measured from the engraved faces of the reference PolyDiceGenerator D20 STL.
-pub(super) const D20_NUMBER_TIPS: [usize; 20] =
-    [1, 7, 6, 5, 5, 8, 3, 3, 4, 4, 7, 8, 3, 6, 8, 4, 6, 7, 5, 10];
+// Face corners the engraved numbers point toward in the reference STLs, in Workplane face order.
+pub(super) fn number_tips(kind: Kind) -> Option<&'static [usize]> {
+    Some(match kind {
+        Kind::D8 => &[4, 4, 4, 4, 1, 1, 1, 1],
+        Kind::D12 => &[12, 9, 13, 11, 17, 4, 15, 2, 10, 8, 7, 6],
+        Kind::D12Rhombic => &[12, 4, 11, 9, 11, 10, 10, 1, 4, 4, 3, 1],
+        Kind::D20 => &[1, 7, 6, 5, 5, 8, 3, 3, 4, 4, 7, 8, 3, 6, 8, 4, 6, 7, 5, 10],
+        _ => return None,
+    })
+}
 
 pub(super) fn numbers(kind: Kind) -> &'static str {
     match kind {

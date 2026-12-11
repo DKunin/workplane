@@ -443,8 +443,11 @@ impl Die {
             .zip(labels.split_whitespace())
         {
             settings.mark = Mark::Text(number.into());
-            settings.align_to_tip = self.kind.has_length_modifier() || self.kind == Kind::D20;
-            settings.degrees = if settings.align_to_tip {
+            settings.align_to_tip =
+                self.kind.has_length_modifier() || face.reference_number_angle.is_some();
+            settings.degrees = if self.kind == Kind::D00 {
+                90.
+            } else if settings.align_to_tip {
                 0.
             } else {
                 face.number_angle
@@ -910,10 +913,26 @@ impl Die {
             .into_iter()
             .map(|indices| Face::new(indices, &vertices))
             .collect();
-        if self.kind == Kind::D20 {
-            for (face, tip) in faces.iter_mut().zip(presets::D20_NUMBER_TIPS) {
-                let up = vertices[tip] - face.center;
-                face.reference_number_angle = Some(face.angle(up.cross(face.normal)));
+        if let Some(tips) = presets::number_tips(self.kind) {
+            for (face, &tip) in faces.iter_mut().zip(tips) {
+                face.set_number_reference(vertices[tip] - face.center);
+            }
+        } else if self.kind == Kind::D6 {
+            for (face, turn) in faces.iter_mut().zip([-90., 180., -90., 180., 90., 0.]) {
+                face.reference_number_angle = Some(face.number_angle + turn);
+            }
+        } else if self.kind == Kind::D4Pyramid {
+            for face in &mut faces {
+                face.set_number_reference(face.center - vertices[4]);
+            }
+        } else if matches!(self.kind, Kind::D4Crystal | Kind::D4Infinity) {
+            let directions = if self.kind == Kind::D4Crystal {
+                [-1.; 4]
+            } else {
+                [1., -1., 1., -1.]
+            };
+            for (face, direction) in faces.iter_mut().zip(directions) {
+                face.set_number_reference(orientation * (direction * DVec3::Y));
             }
         } else if self.kind.has_length_modifier() {
             for face in &mut faces {
@@ -1040,6 +1059,10 @@ impl Face {
             } else {
                 0.
             }
+    }
+
+    fn set_number_reference(&mut self, up: DVec3) {
+        self.reference_number_angle = Some(self.angle(up.cross(self.normal)));
     }
 
     fn edit_frame(&self, align_to_tip: bool) -> FaceEditFrame {
@@ -1241,12 +1264,17 @@ mod tests {
                         .find(|&index| index < 2)
                         .unwrap();
                     let direction = (blank_faces.vertices[tip] - face.center).normalize();
+                    let tip_axis = if kind == Kind::D00 {
+                        orientation.x_axis
+                    } else {
+                        orientation.y_axis
+                    };
                     assert!(
-                        direction.dot(orientation.y_axis) > 0.999_999,
+                        direction.dot(tip_axis) > 0.999_999,
                         "{kind:?} face {}",
                         index + 1
                     );
-                } else {
+                } else if !matches!(kind, Kind::D4Infinity | Kind::D12Rhombic) {
                     assert!(
                         Face::edges(&face.indices).any(|[a, b]| {
                             let edge =
@@ -1375,7 +1403,12 @@ mod tests {
                 let direction = (modified.vertices[tip] - face.center).normalize();
                 let orientation =
                     face.basis() * DMat3::from_rotation_z(face.mark_angle(settings).to_radians());
-                assert!(direction.dot(orientation.y_axis) > 0.999_999);
+                let tip_axis = if kind == Kind::D00 {
+                    orientation.x_axis
+                } else {
+                    orientation.y_axis
+                };
+                assert!(direction.dot(tip_axis) > 0.999_999);
             }
             assert!(die.solid().is_ok());
             let json = serde_json::to_string(&die).unwrap();
@@ -1386,40 +1419,115 @@ mod tests {
     }
 
     #[test]
-    fn d20_numbers_point_away_from_the_reference_base_edges() {
-        // For each number from 1 to 20, the neighbor across its baseline in the reference STL.
-        let below = [
-            13, 20, 19, 14, 13, 14, 1, 20, 19, 8, 13, 2, 1, 20, 7, 8, 7, 2, 1, 8,
+    fn numbers_point_away_from_the_reference_base_edges() {
+        // For each number in ascending order, the neighbor across its baseline in the STL.
+        let cases: &[(Kind, &[usize])] = &[
+            (Kind::D6, &[2, 3, 1, 5, 6, 4]),
+            (Kind::D8, &[4, 3, 2, 1, 8, 7, 6, 5]),
+            (Kind::D12, &[4, 1, 12, 1, 1, 1, 12, 12, 12, 1, 12, 9]),
+            (
+                Kind::D20,
+                &[
+                    13, 20, 19, 14, 13, 14, 1, 20, 19, 8, 13, 2, 1, 20, 7, 8, 7, 2, 1, 8,
+                ],
+            ),
         ];
-        let mut die = Die::new(Kind::D20);
-        let blank = die.blank();
-        let vertices = &blank.vertices;
-        die.number_faces();
-        for (face, settings) in blank.faces.iter().zip(&die.faces) {
-            let Mark::Text(number) = &settings.mark else {
-                panic!("expected an auto-numbered face");
-            };
-            let neighbor = below[number.parse::<usize>().unwrap() - 1].to_string();
-            let neighbor_index = die
-                .faces
-                .iter()
-                .position(
-                    |settings| matches!(&settings.mark, Mark::Text(text) if text == &neighbor),
-                )
-                .unwrap();
-            let edge: Vec<_> = face
-                .indices
-                .iter()
-                .copied()
-                .filter(|corner| blank.faces[neighbor_index].indices.contains(corner))
-                .collect();
-            assert_eq!(edge.len(), 2, "face {number} should border {neighbor}");
-            let expected_up =
-                (face.center - vertices[edge[0]].midpoint(vertices[edge[1]])).normalize();
-            let actual_up = face.basis()
-                * DMat3::from_rotation_z(face.mark_angle(settings).to_radians())
-                * DVec3::Y;
-            assert!(actual_up.dot(expected_up) > 0.999_999, "face {number}");
+        for &(kind, below) in cases {
+            let mut die = Die::new(kind);
+            let blank = die.blank();
+            let vertices = &blank.vertices;
+            die.number_faces();
+            for (face, settings) in blank.faces.iter().zip(&die.faces) {
+                let Mark::Text(number) = &settings.mark else {
+                    panic!("expected an auto-numbered face");
+                };
+                let neighbor = below[number.parse::<usize>().unwrap() - 1].to_string();
+                let neighbor_index = die
+                    .faces
+                    .iter()
+                    .position(
+                        |settings| matches!(&settings.mark, Mark::Text(text) if text == &neighbor),
+                    )
+                    .unwrap();
+                let edge: Vec<_> = face
+                    .indices
+                    .iter()
+                    .copied()
+                    .filter(|corner| blank.faces[neighbor_index].indices.contains(corner))
+                    .collect();
+                assert_eq!(
+                    edge.len(),
+                    2,
+                    "{kind:?} face {number} should border {neighbor}"
+                );
+                let expected_up =
+                    (face.center - vertices[edge[0]].midpoint(vertices[edge[1]])).normalize();
+                let actual_up = number_up(face, settings);
+                assert!(
+                    actual_up.dot(expected_up) > 0.999_999,
+                    "{kind:?} face {number}"
+                );
+            }
+        }
+    }
+
+    fn number_up(face: &Face, settings: &FaceSettings) -> DVec3 {
+        face.basis() * DMat3::from_rotation_z(face.mark_angle(settings).to_radians()) * DVec3::Y
+    }
+
+    #[test]
+    fn alternate_presets_follow_the_reference_number_directions() {
+        let rhombic_up = [
+            DVec3::Y,
+            DVec3::NEG_X + DVec3::Z,
+            DVec3::NEG_X - DVec3::Z,
+            DVec3::X - DVec3::Z,
+            DVec3::Y,
+            DVec3::X + DVec3::Z,
+            DVec3::X + DVec3::Z,
+            DVec3::NEG_Y,
+            DVec3::X - DVec3::Z,
+            DVec3::NEG_X - DVec3::Z,
+            DVec3::NEG_X + DVec3::Z,
+            DVec3::Y,
+        ];
+        for kind in [
+            Kind::D4Crystal,
+            Kind::D4Infinity,
+            Kind::D4Pyramid,
+            Kind::D12Rhombic,
+        ] {
+            let mut die = Die::new(kind);
+            let blank = die.blank();
+            die.number_faces();
+            for (face, settings) in blank.faces.iter().zip(&die.faces) {
+                let Mark::Text(number) = &settings.mark else {
+                    panic!("expected an auto-numbered face");
+                };
+                let up = match kind {
+                    Kind::D4Crystal => DVec3::NEG_Y,
+                    Kind::D4Infinity if matches!(number.as_str(), "1" | "4") => DVec3::Y,
+                    Kind::D4Infinity => DVec3::NEG_Y,
+                    Kind::D4Pyramid => {
+                        let [a, b] = Face::edges(&face.indices)
+                            .min_by(|a, b| {
+                                let lengths = [a, b].map(|edge| {
+                                    blank.vertices[edge[0]]
+                                        .distance_squared(blank.vertices[edge[1]])
+                                });
+                                lengths[0].total_cmp(&lengths[1])
+                            })
+                            .unwrap();
+                        blank.vertices[a].midpoint(blank.vertices[b]) - face.center
+                    }
+                    Kind::D12Rhombic => rhombic_up[number.parse::<usize>().unwrap() - 1],
+                    _ => unreachable!(),
+                };
+                assert!(
+                    number_up(face, settings).dot(up.normalize()) > 0.999_999,
+                    "{kind:?} face {number}"
+                );
+            }
         }
     }
 
