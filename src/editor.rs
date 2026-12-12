@@ -3891,6 +3891,84 @@ mod tests {
     }
 
     #[test]
+    fn shift_corner_drag_scales_an_imported_stl_in_all_three_dimensions() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("offset-box.stl");
+        let mut scene = Scene::default();
+        scene.objects.push(Object::new(
+            Shape::Box {
+                size: [24., 32., 20.],
+            },
+            [5., -3., 7.],
+        ));
+        model::export(&scene, &path)?;
+
+        let ctx = egui::Context::default();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(850., 600.));
+        let mut editor = Editor::new(&ctx, None);
+        editor.add(model::import(&path)?);
+        let initial = editor.scene.clone();
+        let plane = editor.active_workplane();
+        let before = editor.meshes[0].footprint(plane);
+        let matrix = editor.camera.matrix(rect);
+        let (_, handles) = editor.handles(matrix, rect).unwrap();
+        let (_, start) = handles
+            .into_iter()
+            .find(|(control, _)| *control == Handle::Corner([true, true]))
+            .unwrap();
+        let end = viewport::project(
+            matrix,
+            rect,
+            (before.point(DVec2::ONE) + DVec3::new(3., 4., 0.)).as_vec3(),
+        )
+        .unwrap();
+
+        let mut frame = |modifiers, events| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(rect),
+                    events,
+                    modifiers,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| editor.viewport(ui));
+                },
+            );
+            editor.meshes[0].footprint(plane)
+        };
+        let mouse = |pos, pressed, modifiers| egui::Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers,
+        };
+        let plain = egui::Modifiers::NONE;
+        let shift = egui::Modifiers::SHIFT;
+        frame(plain, vec![]);
+        frame(
+            plain,
+            vec![egui::Event::PointerMoved(start), mouse(start, true, plain)],
+        );
+        let unmodified = frame(plain, vec![egui::Event::PointerMoved(end)]);
+        assert_eq!(unmodified.dimensions(), DVec3::new(27., 36., 20.));
+        assert_eq!(unmodified.min, before.min);
+
+        let scaled = frame(shift, vec![]);
+        assert_eq!(scaled.dimensions(), DVec3::new(30., 40., 25.));
+        assert_eq!(
+            scaled.point(DVec2::splat(0.5)),
+            before.point(DVec2::splat(0.5))
+        );
+        frame(shift, vec![mouse(end, false, shift)]);
+        editor.undo(false);
+        assert_eq!(editor.scene, initial);
+        Ok(())
+    }
+
+    #[test]
     fn vertical_handles_resize_or_lift_in_iso_top_and_bottom_views() {
         let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(850., 600.));
         for pitch in [0.62, 1.565, -1.565] {

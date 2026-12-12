@@ -274,10 +274,14 @@ impl Object {
                 (min_size / original).max_element(),
                 (max_size / original).min_element(),
             );
-            (
-                footprint.point(DVec2::splat(0.5)),
-                (original * factor).clamp(min_size, max_size),
-            )
+            let anchor = footprint.point(DVec2::splat(0.5));
+            if matches!(self.shape, Shape::Mesh(_)) {
+                let height = footprint.height;
+                ensure!(height.is_finite() && height > 0., "Invalid height");
+                let factor = factor.clamp(height.min(0.1) / height, height.max(10_000.) / height);
+                return self.stretch_world(anchor, DMat3::from_diagonal(DVec3::splat(factor)));
+            }
+            (anchor, (original * factor).clamp(min_size, max_size))
         } else {
             let anchor = footprint.point((DVec2::ONE - directions) * 0.5);
             let movement = (movement / snap).round() * snap;

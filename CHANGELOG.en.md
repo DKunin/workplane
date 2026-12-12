@@ -13,6 +13,7 @@
 - **SVG for all faces** adds shared artwork to a die. Each face can use, override, or hide it. Existing face SVGs stay as overrides.
 - **Auto-number** on D20 matches all 20 number orientations in the PolyDiceGenerator reference die.
 - **Auto-number** matches the reference orientations on D4 Crystal, D4 Infinity, D4 Pyramid, D6, D8, D00, D12, and D12 Rhombic.
+- Shift-dragging an STL mesh corner scales width, depth, and height uniformly and keeps the center of the base fixed.
 
 ## 0.3.3 — 2026-12-05
 
